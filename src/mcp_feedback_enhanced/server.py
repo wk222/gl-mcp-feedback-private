@@ -111,9 +111,15 @@ _encoding_initialized = init_encoding()
 SERVER_NAME = "互动式反馈收集 MCP"
 SSH_ENV_VARS = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
 REMOTE_ENV_VARS = ["REMOTE_CONTAINERS", "CODESPACES"]
-# 等用户回复的时限（秒），默认值和上限相同，调用方给的更大也只等这么久。
-# Cursor 对每次 MCP 工具调用有 120 秒的空闲超时，等待期间靠心跳（进度通知）重新计时，总时限 60 分钟，这里远在其内
-MAX_FEEDBACK_TIMEOUT_SECONDS = 600
+# 等用户回复的时限（秒），调用方给的更大也只等这么久。
+# Cursor 对每次 MCP 工具调用有 120 秒空闲超时（等待期间靠心跳重新计时）和 3600 秒硬上限：
+# 超过硬上限后客户端会放弃调用，服务端再发进度通知会让整条 MCP 连接被标成 error，所以上限取 3300。
+try:
+    MAX_FEEDBACK_TIMEOUT_SECONDS = max(
+        60, min(int(os.getenv("MCP_MAX_FEEDBACK_TIMEOUT", "600")), 3300)
+    )
+except ValueError:
+    MAX_FEEDBACK_TIMEOUT_SECONDS = 600
 
 mcp: Any = FastMCP(SERVER_NAME)
 

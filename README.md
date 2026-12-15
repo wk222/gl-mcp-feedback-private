@@ -18,7 +18,7 @@
 
 | 名称 | 说明 |
 |------|------|
-| `interactive_feedback` | 打开 Web UI 收集反馈。参数：`project_directory`、`summary`（Markdown，必填，分「我的理解」「等你决定」两节）、`timeout`（秒，默认 600，也是上限，更大的值按 600 处理）、`conversation_id`（可选，由 Cursor 钩子填入，AI 不要填） |
+| `interactive_feedback` | 打开 Web UI 收集反馈。参数：`project_directory`、`summary`（Markdown，必填，分「我的理解」「等你决定」两节）、`timeout`（秒，默认 600，上限由 `MCP_MAX_FEEDBACK_TIMEOUT` 决定，更大的值按上限处理）、`conversation_id`（可选，由 Cursor 钩子填入，AI 不要填） |
 | `get_system_info` | 返回平台、Python 版本、是否远程 / WSL 等环境信息 |
 | prompt `chat` | 无参数，激活互动模式。在 Cursor 中输入 `/user-gl-mcp-feedback/chat`（前缀随 MCP 配置里的服务器名而定） |
 
@@ -64,6 +64,7 @@
 | `MCP_WEB_HOST` | Web UI 绑定地址 | `127.0.0.1` |
 | `MCP_WEB_PORT` | Web UI 端口，范围 `1024-65535`，`0` 表示系统自动分配 | `8765` |
 | `MCP_DEBUG` | 调试日志（输出到 stderr），`true` / `false` | `false` |
+| `MCP_MAX_FEEDBACK_TIMEOUT` | 单次等待上限（秒），范围 `60-3300`，超出按边界取值，非数字按默认 | `600` |
 
 `MCP_WEB_HOST` 为 `127.0.0.1` 时只能本机访问；SSH 远程开发时可设为 `0.0.0.0`，再用 `http://[远程主机 IP]:8765` 访问。也可以保持默认，改用 SSH 端口转发把远程的 8765 转到本机。详见 [SSH Remote 环境使用指南](docs/zh-CN/ssh-remote/browser-launch-issues.md)。
 
