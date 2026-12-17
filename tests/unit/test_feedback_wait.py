@@ -42,9 +42,16 @@ class HeartbeatRecorder:
 class FakeLaunch:
     """替身：记下收到的参数，等用户回复期间发几次心跳，再按设定返回或抛错"""
 
-    def __init__(self, *, heartbeats: int = 0, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        heartbeats: int = 0,
+        error: Exception | None = None,
+        result: dict | None = None,
+    ) -> None:
         self.heartbeats = heartbeats
         self.error = error
+        self.result = result
         self.timeout: int | None = None
 
     async def __call__(
@@ -62,6 +69,8 @@ class FakeLaunch:
             await on_heartbeat(30.0 * (index + 1), 595.0)
         if self.error is not None:
             raise self.error
+        if self.result is not None:
+            return self.result
         return {"interactive_feedback": "收到", "images": []}
 
 
@@ -204,6 +213,85 @@ class TestWaitHeartbeat:
         assert session.feedback_completed.is_set(), "等待线程靠这个事件放行"
 
 
+class FakeWebSocket:
+    """替身：记下服务端发给页面的消息"""
+
+    def __init__(self) -> None:
+        self.messages: list[dict] = []
+
+    async def send_json(self, message: dict) -> None:
+        self.messages.append(message)
+
+
+class TestAutoReply:
+    """用户超过设定时间没回复时，自动回复「继续」让 AI 接着干"""
+
+    async def test_auto_reply_returns_when_user_stays_silent(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+        websocket = FakeWebSocket()
+        session.websocket = websocket
+
+        result = await asyncio.wait_for(
+            session.wait_for_feedback(
+                600, auto_reply_after=0.15, auto_reply_text="继续"
+            ),
+            2,
+        )
+
+        assert result["interactive_feedback"] == "继续"
+        assert result["auto_replied"] is True
+        assert result["auto_reply_after"] == 0.15
+        assert session.auto_replied
+        assert session.feedback_result == "继续"
+        assert session.feedback_submitted_at is not None
+        assert not session.is_awaiting_feedback()
+        assert websocket.messages == [
+            {"type": "auto_replied", "text": "继续", "after_seconds": 0.15}
+        ]
+
+    async def test_user_reply_before_the_auto_reply_wins(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+        task = asyncio.create_task(session.wait_for_feedback(600, auto_reply_after=1.0))
+        await asyncio.sleep(0.1)
+
+        session.feedback_result = "我自己回的"
+        session.feedback_completed.set()
+        result = await asyncio.wait_for(task, 2)
+
+        assert result["interactive_feedback"] == "我自己回的"
+        assert result["auto_replied"] is False
+        assert not session.auto_replied
+
+    async def test_no_auto_reply_when_the_wait_ends_first(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=0.2)
+
+        with pytest.raises(FeedbackTimeoutError):
+            await session.wait_for_feedback(600, auto_reply_after=0.5)
+
+        assert not session.auto_replied
+
+    async def test_auto_reply_text_is_configurable(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+
+        result = await asyncio.wait_for(
+            session.wait_for_feedback(
+                600, auto_reply_after=0.05, auto_reply_text="继续吧"
+            ),
+            2,
+        )
+
+        assert result["interactive_feedback"] == "继续吧"
+        assert result["auto_replied"] is True
+
+
 class TestToolHeartbeat:
     async def test_heartbeats_reach_the_client_as_progress_notifications(
         self, monkeypatch: pytest.MonkeyPatch
@@ -325,6 +413,31 @@ class TestToolHeartbeat:
         assert "不要再调用 interactive_feedback" in text
         assert "结束这一回合" in text
         assert "TIMEOUT" not in text
+
+    async def test_auto_reply_is_marked_as_sent_by_the_system(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            server,
+            "launch_web_feedback_ui",
+            FakeLaunch(
+                result={
+                    "interactive_feedback": "继续",
+                    "images": [],
+                    "auto_replied": True,
+                    "auto_reply_after": 300,
+                }
+            ),
+        )
+
+        async with Client(server.mcp) as client:
+            result = await client.call_tool("interactive_feedback", {"summary": "测试"})
+
+        text = first_text(result.content)
+        assert "=== 用户反馈 ===" in text
+        assert "5 分钟没有回复" in text
+        assert "系统自动发送的「继续」" in text
+        assert "不是用户本人写的" in text
 
     async def test_other_timeouts_are_not_mistaken_for_the_user_not_replying(
         self, monkeypatch: pytest.MonkeyPatch

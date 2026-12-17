@@ -303,7 +303,7 @@ class TestToolCallContext:
         assert context.startswith("（你工作期间，用户追加了 3 条消息")
         assert "处理完再调用 interactive_feedback 汇报" in context
         assert "（附 1 张图片，已存成本地文件，用 Read 查看）" in context
-        assert "图片：/tmp/images/m1/1.png" in context
+        assert f"图片：{Path('/tmp/images/m1/1.png')}" in context
         assert context.index("看看这张图") < context.index("（无文字）")
         assert context.index("（无文字）") < context.index("第三条")
         assert context.count("[1] ") == context.count("[2] ") == 1
@@ -1703,6 +1703,10 @@ class TestHookRuntime:
         # 0 和负数在 os.kill 里是进程组，不能拿去探测
         assert not hook_module.process_is_alive(pid)
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows 用 OpenProcess 判断进程，不走 os.kill",
+    )
     def test_a_process_of_another_user_counts_as_alive(
         self, hook_module: ModuleType, monkeypatch: pytest.MonkeyPatch
     ):

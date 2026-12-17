@@ -45,6 +45,9 @@ from .utils.port_manager import PortManager
 
 # 用户连续没有回复这么久（秒）就结束等待，不再让 AI 反复重试
 DEFAULT_MAX_NO_REPLY_SECONDS = 2 * 60 * 60
+# 用户这么久（秒）没回复就自动回复「继续」，让 AI 接着干；0 表示关闭
+DEFAULT_AUTO_REPLY_SECONDS = 5 * 60
+DEFAULT_AUTO_REPLY_TEXT = "继续"
 
 
 def read_max_no_reply_seconds() -> int:
@@ -55,6 +58,21 @@ def read_max_no_reply_seconds() -> int:
         )
     except ValueError:
         return DEFAULT_MAX_NO_REPLY_SECONDS
+
+
+def read_auto_reply_seconds() -> int:
+    """自动回复前等用户回复的秒数，由环境变量 MCP_AUTO_REPLY_TIMEOUT 调整，0 表示关闭"""
+    try:
+        return max(
+            0, int(os.getenv("MCP_AUTO_REPLY_TIMEOUT", DEFAULT_AUTO_REPLY_SECONDS))
+        )
+    except ValueError:
+        return DEFAULT_AUTO_REPLY_SECONDS
+
+
+def read_auto_reply_text() -> str:
+    """用户超时未回复时自动发送的内容，由环境变量 MCP_AUTO_REPLY_TEXT 调整"""
+    return os.getenv("MCP_AUTO_REPLY_TEXT", "").strip() or DEFAULT_AUTO_REPLY_TEXT
 
 
 class WebUIManager:
@@ -131,6 +149,8 @@ class WebUIManager:
                 preferred_port=preferred_port, auto_cleanup=auto_cleanup, host=self.host
             )
         self.max_no_reply_seconds = read_max_no_reply_seconds()
+        self.auto_reply_seconds = read_auto_reply_seconds()
+        self.auto_reply_text = read_auto_reply_text()
         self.app = FastAPI(title="gl-mcp-feedback", lifespan=self._lifespan)
 
         # 对话房间：键是房间标识（对话标识，没有对话标识的调用共用 default）。
@@ -768,11 +788,14 @@ async def launch_web_feedback_ui(
     wait_timeout = max(1, math.ceil(remaining)) if reached_limit_on_timeout else timeout
 
     try:
-        # 等待用户反馈，传递 timeout 参数
+        # 等待用户反馈，传递 timeout 参数；用户超过设定时间没回复就按自动回复继续
         result = await session.wait_for_feedback(
-            wait_timeout, on_heartbeat=on_heartbeat
+            wait_timeout,
+            on_heartbeat=on_heartbeat,
+            auto_reply_after=manager.auto_reply_seconds or None,
+            auto_reply_text=manager.auto_reply_text,
         )
-        debug_log("收到用户反馈")
+        debug_log("收到自动回复" if result.get("auto_replied") else "收到用户反馈")
         return result
     except FeedbackTimeoutError as e:
         if reached_limit_on_timeout:

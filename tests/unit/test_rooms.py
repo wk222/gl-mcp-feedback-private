@@ -711,6 +711,31 @@ class TestLaunchEndToEnd:
             result = await asyncio.wait_for(call, 10)
         assert result["interactive_feedback"] == "这次的回复"
 
+    async def test_auto_reply_continues_without_user_reply(
+        self, live_manager: tuple[WebUIManager, list[str]]
+    ):
+        manager, _ = live_manager
+        manager.auto_reply_seconds = 0.1
+        manager.auto_reply_text = "继续"
+
+        result = await asyncio.wait_for(
+            launch_web_feedback_ui(
+                "/tmp/project-a", "等你确认", 30, conversation_id=CONVERSATION_A
+            ),
+            10,
+        )
+
+        assert result["auto_replied"] is True
+        assert result["interactive_feedback"] == "继续"
+        room = manager.get_room(CONVERSATION_A)
+        assert room is not None
+        assert room.current_session is not None
+        assert room.current_session.auto_replied
+        assert not room.current_session.is_awaiting_feedback()
+        assert room.unanswered_since is not None, (
+            "自动回复不算用户回话，连续无回复计时继续"
+        )
+
     async def test_cancelled_wait_resets_the_unanswered_clock(
         self, live_manager: tuple[WebUIManager, list[str]]
     ):

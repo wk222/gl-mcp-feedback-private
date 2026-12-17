@@ -314,6 +314,22 @@ def build_timeout_guidance(waited_seconds: float) -> str:
     )
 
 
+def format_duration(seconds: float) -> str:
+    """把秒数写成好读的时长
+
+    Args:
+        seconds: 秒数
+
+    Returns:
+        整小时写「N 小时」，整分钟写「N 分钟」，其余写「N 秒」
+    """
+    if seconds >= 3600 and seconds % 3600 == 0:
+        return f"{int(seconds // 3600)} 小时"
+    if seconds >= 60 and seconds % 60 == 0:
+        return f"{int(seconds // 60)} 分钟"
+    return f"{seconds:g} 秒"
+
+
 def build_no_reply_guidance(total_seconds: float) -> str:
     """用户连续没有回复达到总时限时给 AI 的提示
 
@@ -323,18 +339,31 @@ def build_no_reply_guidance(total_seconds: float) -> str:
     Returns:
         提示文字，让 AI 结束这一回合，不要再调用工具等待
     """
-    if total_seconds % 3600 == 0:
-        duration = f"{int(total_seconds // 3600)} 小时"
-    elif total_seconds % 60 == 0:
-        duration = f"{int(total_seconds // 60)} 分钟"
-    else:
-        duration = f"{total_seconds:g} 秒"
+    duration = format_duration(total_seconds)
     return (
         "[interactive_feedback ENDED]\n"
         f"用户连续 {duration} 没有回复，等待已自动结束。"
         "这不是用户的答复，也不代表问题已解决。\n"
         "请立即结束这一回合，不要再调用 interactive_feedback，也不要继续等待；"
         "用一句话告诉用户因长时间没有回复已结束本次等待，等用户主动发新消息后再继续。"
+    )
+
+
+def build_auto_reply_note(waited_seconds: float, text: str) -> str:
+    """用户超时未回复、系统自动回复时放在反馈内容前面的说明
+
+    Args:
+        waited_seconds: 自动回复前等了多久（秒）
+        text: 自动回复的内容
+
+    Returns:
+        给 AI 的说明文字，后面接自动回复的内容
+    """
+    waited = f"{format_duration(waited_seconds)}" if waited_seconds > 0 else "一段时间"
+    return (
+        f"（用户 {waited}没有回复，这是系统自动发送的「{text}」，不是用户本人写的。"
+        "按你推荐的方案继续推进；之后仍有需要用户决定的地方，可以再次调用本工具确认。）\n"
+        f"{text}"
     )
 
 
@@ -442,6 +471,14 @@ async def interactive_feedback(
         Either way they are NOT an answer to the ``summary`` you just
         passed: treat them as new instructions in the given order, act on
         them, then call this tool again.
+
+    Auto reply:
+        When the user does not reply within the auto-reply delay (default 5
+        minutes, configurable), the call returns a system auto-reply (default
+        ``继续``) instead of waiting further. The result explicitly states it
+        was sent by the system, not written by the user: treat it as
+        permission to continue with your recommended option, and ask the user
+        again later if a real decision is still needed.
     """
     # summary 运行时校验：阻止 AI 使用空串或占位套话偷懒
     # 规范化：去首尾空白 + 去末尾中英文标点，让“我已完成了您请求的任务”“…。”“… .”都能命中
@@ -495,12 +532,18 @@ async def interactive_feedback(
 
         feedback_items = []
 
+        feedback_text = result.get("interactive_feedback") or ""
+        if result.get("auto_replied"):
+            feedback_text = build_auto_reply_note(
+                result.get("auto_reply_after") or 0, feedback_text
+            )
+
         # 图片通过 MCPImage 单独传递，不在文本里放 base64（节省 token）
-        if result.get("interactive_feedback"):
+        if feedback_text:
             feedback_items.append(
                 TextContent(
                     type="text",
-                    text=f"=== 用户反馈 ===\n{result['interactive_feedback']}",
+                    text=f"=== 用户反馈 ===\n{feedback_text}",
                 )
             )
 

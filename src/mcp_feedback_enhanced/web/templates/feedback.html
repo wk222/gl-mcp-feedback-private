@@ -893,6 +893,13 @@
                     loadHistory('keep');
                     return;
                 }
+                if (data.type === 'auto_replied') {
+                    // 用户超时未回复，系统自动回复了「继续」：AI 已接着干，刷新记录并提示
+                    const autoText = data.text || autoReply.text;
+                    setComposerNotice('超时未回复，已自动回复「' + autoText + '」');
+                    loadHistory('keep');
+                    return;
+                }
                 if (data.type === 'status_update') {
                     // 页面刚连上服务端时补拉一次记录，保证新打开的页面能看到当前提问
                     loadHistory('auto');
@@ -975,6 +982,8 @@
         let rounds = [];
         let queued = [];
         let queueLimit = 3;
+        // 用户多久没回复会自动回复什么（由 /api/all-sessions 提供）
+        let autoReply = { seconds: 0, text: '继续' };
         let historyLoaded = false;
         let loadSeq = 0;
         let scrollSeq = 0;
@@ -1005,6 +1014,13 @@
         };
 
         const pad2 = (n) => String(n).padStart(2, '0');
+
+        // 把秒数写成好读的时长：整小时写小时，整分钟写分钟，其余写秒
+        const formatDuration = (seconds) => {
+            if (seconds >= 3600 && seconds % 3600 === 0) return (seconds / 3600) + ' 小时';
+            if (seconds >= 60 && seconds % 60 === 0) return (seconds / 60) + ' 分钟';
+            return seconds + ' 秒';
+        };
 
         // 当天只显示时分秒，昨天加「昨天」，更早显示月日，跨年再加年份
         const formatChatTime = (ms) => {
@@ -1089,6 +1105,8 @@
                 else if (full) text = queueFullText();
                 else if (!awaiting) {
                     text = 'AI 正在处理，消息会排队（' + getPendingQueued().length + '/' + queueLimit + '），AI 下次调用工具或提问时一并读取';
+                } else if (autoReply.seconds > 0) {
+                    text += ' · ' + formatDuration(autoReply.seconds) + '未回复将自动回复「' + autoReply.text + '」';
                 }
                 hint.textContent = composerNotice || text;
                 hint.title = composerNotice || text;
@@ -1310,6 +1328,12 @@
             time.className = 'tabular-nums';
             time.textContent = formatChatTime(ms);
             line.append(time);
+            if (item.role === 'user' && item.round && item.round.auto_replied) {
+                const tag = document.createElement('span');
+                tag.className = 'text-amber-300/80';
+                tag.textContent = '自动回复';
+                line.append(tag);
+            }
             if (item.role === 'queued') appendQueuedStatus(line, item.message);
             return line;
         };
@@ -1492,6 +1516,10 @@
                     .sort((a, b) => a.submitted_at - b.submitted_at)
                     .concat(unconfirmed);
                 queueLimit = data.queue_limit || queueLimit;
+                autoReply = {
+                    seconds: Number(data.auto_reply_seconds) || 0,
+                    text: data.auto_reply_text || '继续'
+                };
                 historyLoaded = true;
                 // 「队列已满」的提示只在队列确实还是满的时候保留，撤回、删除、被取走之后不该再提示
                 if (composerNotice === queueFullText() && !isQueueFull()) clearComposerNotice();

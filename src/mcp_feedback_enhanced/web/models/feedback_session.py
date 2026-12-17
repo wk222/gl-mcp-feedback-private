@@ -99,6 +99,9 @@ class WebFeedbackSession:
         self.settings: dict[str, Any] = {}  # 图片设定
         self.feedback_completed = threading.Event()
         self._cleanup_done = False  # 防止重复清理
+        # 用户超过设定时间没回复时，按自动回复（默认「继续」）继续
+        self.auto_replied = False
+        self.auto_reply_after: float | None = None
 
         # 新增：会话状态管理
         self.status = SessionStatus.WAITING
@@ -254,6 +257,7 @@ class WebFeedbackSession:
             "project_directory": self.project_directory,
             "summary": self.summary,
             "session_id": self.session_id,
+            "auto_replied": self.auto_replied,
         }
 
     def is_awaiting_feedback(self) -> bool:
@@ -421,7 +425,12 @@ class WebFeedbackSession:
         return timeout - 5
 
     async def wait_for_feedback(
-        self, timeout: int = 600, on_heartbeat: HeartbeatCallback | None = None
+        self,
+        timeout: int = 600,
+        on_heartbeat: HeartbeatCallback | None = None,
+        *,
+        auto_reply_after: float | None = None,
+        auto_reply_text: str = "继续",
     ) -> dict[str, Any]:
         """
         等待用户反馈，包含图片，支援超时自动清理
@@ -429,12 +438,17 @@ class WebFeedbackSession:
         等待期间每 HEARTBEAT_INTERVAL_SECONDS 秒调一次 on_heartbeat，
         调用方（MCP 客户端）靠它得知这次调用还活着，不会因为太久没有任何消息而判定超时。
 
+        设置了 auto_reply_after 且比这次等待短时，用户超过这么久没回复就按自动回复继续，
+        不等满 timeout；自动回复不会把连续没有回复的计时清零（用户本人确实没回复）。
+
         Args:
             timeout: 超时时间（秒）
             on_heartbeat: 心跳回调，参数是已等待的秒数和总共要等的秒数；出错只记日志，不影响等待
+            auto_reply_after: 用户这么久（秒）没回复就自动回复并返回；None、不大于 0 或不小于实际等待时间时不自动回复
+            auto_reply_text: 自动回复的内容
 
         Returns:
-            dict: 反馈结果
+            dict: 反馈结果，``auto_replied`` 为 True 表示这次是超时自动回复的
 
         Raises:
             FeedbackTimeoutError: 用户在时限内没有回复
@@ -449,29 +463,36 @@ class WebFeedbackSession:
             loop = asyncio.get_running_loop()
             started = time.monotonic()
             deadline = started + actual_timeout
+            auto_deadline: float | None = None
+            if auto_reply_after and 0 < auto_reply_after < actual_timeout:
+                auto_deadline = started + auto_reply_after
+                self.auto_reply_after = auto_reply_after
             completed = False
             while time.monotonic() < deadline:
-                slice_seconds = min(
-                    self.HEARTBEAT_INTERVAL_SECONDS, deadline - time.monotonic()
-                )
+                now = time.monotonic()
+                wake_at = min(deadline, now + self.HEARTBEAT_INTERVAL_SECONDS)
+                if auto_deadline is not None:
+                    wake_at = min(wake_at, auto_deadline)
+                slice_seconds = max(0.0, wake_at - now)
                 completed = await loop.run_in_executor(
                     None, self.feedback_completed.wait, slice_seconds
                 )
                 if completed:
                     break
-                if time.monotonic() < deadline:
+                now = time.monotonic()
+                if auto_deadline is not None and now >= auto_deadline:
+                    await self._apply_auto_reply(auto_reply_text)
+                    completed = True
+                    break
+                if now < deadline:
                     await self._send_heartbeat(
-                        on_heartbeat, time.monotonic() - started, actual_timeout
+                        on_heartbeat, now - started, actual_timeout
                     )
             completed = completed or self.feedback_completed.is_set()
 
             if completed:
                 debug_log(f"会话 {self.session_id} 收到用户反馈")
-                return {
-                    "interactive_feedback": self.feedback_result or "",
-                    "images": self.images,
-                    "settings": self.settings,
-                }
+                return self._feedback_result()
             # 超时了，立即清理资源
             debug_log(
                 f"会话 {self.session_id} 在 {actual_timeout} 秒后超时，开始清理资源..."
@@ -492,6 +513,45 @@ class WebFeedbackSession:
             debug_log(f"会话 {self.session_id} 发生异常: {e}")
             await self._cleanup_resources_on_timeout()
             raise
+
+    def _feedback_result(self) -> dict[str, Any]:
+        """这次等待拿到的反馈结果"""
+        return {
+            "interactive_feedback": self.feedback_result or "",
+            "images": self.images,
+            "settings": self.settings,
+            "auto_replied": self.auto_replied,
+            "auto_reply_after": self.auto_reply_after if self.auto_replied else None,
+        }
+
+    async def _apply_auto_reply(self, text: str) -> None:
+        """用户超时未回复：按自动回复继续，记成一轮回复并通知页面
+
+        Args:
+            text: 自动回复的内容
+        """
+        if self.feedback_completed.is_set():
+            return
+        self.auto_replied = True
+        self.feedback_result = text
+        self.feedback_submitted_at = time.time()
+        self.feedback_images = []
+        self.images = []
+        self.settings = {}
+        self.next_step(f"用户长时间未回复，已自动回复「{text}」")
+        self.feedback_completed.set()
+        debug_log(f"会话 {self.session_id} 超时未回复，自动回复: {text}")
+        if self.websocket:
+            try:
+                await self.websocket.send_json(
+                    {
+                        "type": "auto_replied",
+                        "text": text,
+                        "after_seconds": self.auto_reply_after,
+                    }
+                )
+            except Exception as e:
+                debug_log(f"发送自动回复通知失败: {e}")
 
     async def _send_heartbeat(
         self, on_heartbeat: HeartbeatCallback | None, elapsed: float, total: float
