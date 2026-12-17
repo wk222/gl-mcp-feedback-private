@@ -22,6 +22,7 @@ from fastapi import WebSocket
 from ...debug import web_debug_log as debug_log
 from ...utils.error_handler import ErrorHandler, ErrorType, FeedbackTimeoutError
 from ..constants import get_message_code
+from ..utils.supervisor import SupervisorConfig, request_supervisor_reply
 
 
 class SessionStatus(Enum):
@@ -102,6 +103,8 @@ class WebFeedbackSession:
         # 用户超过设定时间没回复时，按自动回复（默认「继续」）继续
         self.auto_replied = False
         self.auto_reply_after: float | None = None
+        # 自动回复是谁给的：supervisor（智能体监工）或 text（固定内容），没自动回复时为 None
+        self.auto_reply_source: str | None = None
 
         # 新增：会话状态管理
         self.status = SessionStatus.WAITING
@@ -258,6 +261,7 @@ class WebFeedbackSession:
             "summary": self.summary,
             "session_id": self.session_id,
             "auto_replied": self.auto_replied,
+            "auto_reply_source": self.auto_reply_source,
         }
 
     def is_awaiting_feedback(self) -> bool:
@@ -431,6 +435,8 @@ class WebFeedbackSession:
         *,
         auto_reply_after: float | None = None,
         auto_reply_text: str = "继续",
+        supervisor: SupervisorConfig | None = None,
+        supervisor_history: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """
         等待用户反馈，包含图片，支援超时自动清理
@@ -439,13 +445,16 @@ class WebFeedbackSession:
         调用方（MCP 客户端）靠它得知这次调用还活着，不会因为太久没有任何消息而判定超时。
 
         设置了 auto_reply_after 且比这次等待短时，用户超过这么久没回复就按自动回复继续，
-        不等满 timeout；自动回复不会把连续没有回复的计时清零（用户本人确实没回复）。
+        不等满 timeout；配置了智能体监工就由监工给出回复，否则用 auto_reply_text。
+        自动回复不会把连续没有回复的计时清零（用户本人确实没回复）。
 
         Args:
             timeout: 超时时间（秒）
             on_heartbeat: 心跳回调，参数是已等待的秒数和总共要等的秒数；出错只记日志，不影响等待
             auto_reply_after: 用户这么久（秒）没回复就自动回复并返回；None、不大于 0 或不小于实际等待时间时不自动回复
-            auto_reply_text: 自动回复的内容
+            auto_reply_text: 没配置监工或监工调用失败时的自动回复内容
+            supervisor: 智能体监工配置，None 表示不启用
+            supervisor_history: 给监工参考的之前的对话记录，每项含 role 和 content
 
         Returns:
             dict: 反馈结果，``auto_replied`` 为 True 表示这次是超时自动回复的
@@ -481,7 +490,13 @@ class WebFeedbackSession:
                     break
                 now = time.monotonic()
                 if auto_deadline is not None and now >= auto_deadline:
-                    await self._apply_auto_reply(auto_reply_text)
+                    reply_text, source = await self._resolve_auto_reply(
+                        auto_reply_text, supervisor, supervisor_history
+                    )
+                    if self.feedback_completed.is_set():
+                        # 监工想回复期间用户本人先回了，以用户的回复为准
+                        break
+                    await self._apply_auto_reply(reply_text, source)
                     completed = True
                     break
                 if now < deadline:
@@ -522,25 +537,52 @@ class WebFeedbackSession:
             "settings": self.settings,
             "auto_replied": self.auto_replied,
             "auto_reply_after": self.auto_reply_after if self.auto_replied else None,
+            "auto_reply_source": self.auto_reply_source,
         }
 
-    async def _apply_auto_reply(self, text: str) -> None:
+    async def _resolve_auto_reply(
+        self,
+        text: str,
+        supervisor: SupervisorConfig | None,
+        history: list[dict[str, str]] | None,
+    ) -> tuple[str, str]:
+        """决定自动回复的内容和来源：配置了智能体监工就让它来回复，否则用固定内容
+
+        Args:
+            text: 固定自动回复内容
+            supervisor: 智能体监工配置
+            history: 给监工参考的之前的对话记录
+
+        Returns:
+            (回复内容, 来源)，来源是 ``supervisor`` 或 ``text``
+        """
+        if supervisor is not None:
+            reply = await request_supervisor_reply(supervisor, self.summary, history)
+            if reply:
+                debug_log(f"会话 {self.session_id} 由智能体监工回复: {reply}")
+                return reply, "supervisor"
+        return text, "text"
+
+    async def _apply_auto_reply(self, text: str, source: str = "text") -> None:
         """用户超时未回复：按自动回复继续，记成一轮回复并通知页面
 
         Args:
             text: 自动回复的内容
+            source: 回复来源，``supervisor``（智能体监工）或 ``text``（固定内容）
         """
         if self.feedback_completed.is_set():
             return
         self.auto_replied = True
+        self.auto_reply_source = source
         self.feedback_result = text
         self.feedback_submitted_at = time.time()
         self.feedback_images = []
         self.images = []
         self.settings = {}
-        self.next_step(f"用户长时间未回复，已自动回复「{text}」")
+        who = "智能体监工" if source == "supervisor" else "自动"
+        self.next_step(f"用户长时间未回复，已由{who}回复「{text}」")
         self.feedback_completed.set()
-        debug_log(f"会话 {self.session_id} 超时未回复，自动回复: {text}")
+        debug_log(f"会话 {self.session_id} 超时未回复，{who}回复: {text}")
         if self.websocket:
             try:
                 await self.websocket.send_json(
@@ -548,6 +590,7 @@ class WebFeedbackSession:
                         "type": "auto_replied",
                         "text": text,
                         "after_seconds": self.auto_reply_after,
+                        "source": source,
                     }
                 )
             except Exception as e:

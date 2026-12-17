@@ -894,9 +894,10 @@
                     return;
                 }
                 if (data.type === 'auto_replied') {
-                    // 用户超时未回复，系统自动回复了「继续」：AI 已接着干，刷新记录并提示
+                    // 用户超时未回复，系统（或智能体监工）代为回复了：AI 已接着干，刷新记录并提示
                     const autoText = data.text || autoReply.text;
-                    setComposerNotice('超时未回复，已自动回复「' + autoText + '」');
+                    const who = data.source === 'supervisor' ? '智能体已回复' : '已自动回复';
+                    setComposerNotice('超时未回复，' + who + '「' + autoText + '」');
                     loadHistory('keep');
                     return;
                 }
@@ -982,8 +983,8 @@
         let rounds = [];
         let queued = [];
         let queueLimit = 3;
-        // 用户多久没回复会自动回复什么（由 /api/all-sessions 提供）
-        let autoReply = { seconds: 0, text: '继续' };
+        // 用户多久没回复会自动回复什么、是否接了智能体监工（由 /api/all-sessions 提供）
+        let autoReply = { seconds: 0, text: '继续', supervisor: false };
         let historyLoaded = false;
         let loadSeq = 0;
         let scrollSeq = 0;
@@ -1106,7 +1107,9 @@
                 else if (!awaiting) {
                     text = 'AI 正在处理，消息会排队（' + getPendingQueued().length + '/' + queueLimit + '），AI 下次调用工具或提问时一并读取';
                 } else if (autoReply.seconds > 0) {
-                    text += ' · ' + formatDuration(autoReply.seconds) + '未回复将自动回复「' + autoReply.text + '」';
+                    text += autoReply.supervisor
+                        ? ' · ' + formatDuration(autoReply.seconds) + '未回复将由智能体监工回复'
+                        : ' · ' + formatDuration(autoReply.seconds) + '未回复将自动回复「' + autoReply.text + '」';
                 }
                 hint.textContent = composerNotice || text;
                 hint.title = composerNotice || text;
@@ -1331,7 +1334,7 @@
             if (item.role === 'user' && item.round && item.round.auto_replied) {
                 const tag = document.createElement('span');
                 tag.className = 'text-amber-300/80';
-                tag.textContent = '自动回复';
+                tag.textContent = item.round.auto_reply_source === 'supervisor' ? '智能体回复' : '自动回复';
                 line.append(tag);
             }
             if (item.role === 'queued') appendQueuedStatus(line, item.message);
@@ -1518,7 +1521,8 @@
                 queueLimit = data.queue_limit || queueLimit;
                 autoReply = {
                     seconds: Number(data.auto_reply_seconds) || 0,
-                    text: data.auto_reply_text || '继续'
+                    text: data.auto_reply_text || '继续',
+                    supervisor: Boolean(data.supervisor_enabled)
                 };
                 historyLoaded = true;
                 // 「队列已满」的提示只在队列确实还是满的时候保留，撤回、删除、被取走之后不该再提示

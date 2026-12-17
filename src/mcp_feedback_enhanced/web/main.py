@@ -41,6 +41,7 @@ from .routes import setup_routes
 from .utils import get_browser_opener
 from .utils.compression_config import get_compression_manager
 from .utils.port_manager import PortManager
+from .utils.supervisor import read_supervisor_config
 
 
 # 用户连续没有回复这么久（秒）就结束等待，不再让 AI 反复重试
@@ -151,6 +152,8 @@ class WebUIManager:
         self.max_no_reply_seconds = read_max_no_reply_seconds()
         self.auto_reply_seconds = read_auto_reply_seconds()
         self.auto_reply_text = read_auto_reply_text()
+        # 智能体监工配置：用户超时未回复时由它代替用户回复，没配置时为 None
+        self.supervisor = read_supervisor_config()
         self.app = FastAPI(title="gl-mcp-feedback", lifespan=self._lifespan)
 
         # 对话房间：键是房间标识（对话标识，没有对话标识的调用共用 default）。
@@ -722,6 +725,29 @@ def get_web_ui_manager() -> WebUIManager:
     return _web_ui_manager
 
 
+def build_supervisor_history(
+    room: Room, current_session: WebFeedbackSession
+) -> list[dict[str, str]]:
+    """整理给智能体监工参考的最近对话记录（之前的 AI 摘要和用户回复）
+
+    Args:
+        room: 对话房间。
+        current_session: 当前正在等回复的会话，不放进历史里。
+
+    Returns:
+        每项含 role（assistant / user）和 content 的列表
+    """
+    entries: list[dict[str, str]] = []
+    for session in sorted(room.sessions.values(), key=lambda item: item.created_at):
+        if session is current_session:
+            continue
+        if session.summary:
+            entries.append({"role": "assistant", "content": session.summary})
+        if session.feedback_result:
+            entries.append({"role": "user", "content": session.feedback_result})
+    return entries
+
+
 async def launch_web_feedback_ui(
     project_directory: str,
     summary: str,
@@ -794,6 +820,8 @@ async def launch_web_feedback_ui(
             on_heartbeat=on_heartbeat,
             auto_reply_after=manager.auto_reply_seconds or None,
             auto_reply_text=manager.auto_reply_text,
+            supervisor=manager.supervisor,
+            supervisor_history=build_supervisor_history(room, session),
         )
         debug_log("收到自动回复" if result.get("auto_replied") else "收到用户反馈")
         return result

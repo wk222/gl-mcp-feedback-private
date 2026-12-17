@@ -244,6 +244,7 @@ def setup_routes(manager: "WebUIManager"):
                     ),
                     "feedback_images": session.feedback_images,
                     "auto_replied": session.auto_replied,
+                    "auto_reply_source": session.auto_reply_source,
                     "has_websocket": session.websocket is not None,
                     "is_current": session == room.current_session,
                 }
@@ -278,6 +279,7 @@ def setup_routes(manager: "WebUIManager"):
                     "queue_limit": room.message_queue.max_pending,
                     "auto_reply_seconds": manager.auto_reply_seconds,
                     "auto_reply_text": manager.auto_reply_text,
+                    "supervisor_enabled": manager.supervisor is not None,
                 }
             )
 

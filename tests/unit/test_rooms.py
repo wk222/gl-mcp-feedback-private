@@ -34,6 +34,7 @@ from mcp_feedback_enhanced.web.models import (
     WebFeedbackSession,
 )
 from mcp_feedback_enhanced.web.routes.main_routes import resolve_project_files
+from mcp_feedback_enhanced.web.utils.supervisor import SupervisorConfig
 from tests.helpers import wait_until
 
 
@@ -731,10 +732,46 @@ class TestLaunchEndToEnd:
         assert room is not None
         assert room.current_session is not None
         assert room.current_session.auto_replied
+        assert room.current_session.auto_reply_source == "text"
         assert not room.current_session.is_awaiting_feedback()
         assert room.unanswered_since is not None, (
             "自动回复不算用户回话，连续无回复计时继续"
         )
+
+    async def test_supervisor_reply_keeps_cursor_working(
+        self,
+        live_manager: tuple[WebUIManager, list[str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        manager, _ = live_manager
+        manager.auto_reply_seconds = 0.1
+        manager.supervisor = SupervisorConfig(url="http://127.0.0.1:9/v1", model="m")
+        seen: list[str] = []
+
+        async def fake_supervisor(config, summary, history=None):
+            seen.append(summary)
+            return "监工说继续"
+
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.models.feedback_session.request_supervisor_reply",
+            fake_supervisor,
+        )
+
+        result = await asyncio.wait_for(
+            launch_web_feedback_ui(
+                "/tmp/project-a", "汇报进展", 30, conversation_id=CONVERSATION_A
+            ),
+            10,
+        )
+
+        assert result["auto_replied"] is True
+        assert result["auto_reply_source"] == "supervisor"
+        assert result["interactive_feedback"] == "监工说继续"
+        assert seen == ["汇报进展"]
+        room = manager.get_room(CONVERSATION_A)
+        assert room is not None
+        assert room.current_session is not None
+        assert room.current_session.auto_reply_source == "supervisor"
 
     async def test_cancelled_wait_resets_the_unanswered_clock(
         self, live_manager: tuple[WebUIManager, list[str]]

@@ -26,6 +26,7 @@ from mcp_feedback_enhanced.web.models import (
     SessionStatus,
     WebFeedbackSession,
 )
+from mcp_feedback_enhanced.web.utils.supervisor import SupervisorConfig
 from tests.helpers import wait_until
 
 
@@ -247,8 +248,14 @@ class TestAutoReply:
         assert session.feedback_result == "继续"
         assert session.feedback_submitted_at is not None
         assert not session.is_awaiting_feedback()
+        assert result["auto_reply_source"] == "text"
         assert websocket.messages == [
-            {"type": "auto_replied", "text": "继续", "after_seconds": 0.15}
+            {
+                "type": "auto_replied",
+                "text": "继续",
+                "after_seconds": 0.15,
+                "source": "text",
+            }
         ]
 
     async def test_user_reply_before_the_auto_reply_wins(
@@ -290,6 +297,98 @@ class TestAutoReply:
 
         assert result["interactive_feedback"] == "继续吧"
         assert result["auto_replied"] is True
+
+    async def test_supervisor_reply_is_used_when_configured(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+        calls: list[tuple[str, list[dict[str, str]] | None]] = []
+
+        async def fake_supervisor(config, summary, history=None):
+            calls.append((summary, history))
+            return "按方案 A 做"
+
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.models.feedback_session.request_supervisor_reply",
+            fake_supervisor,
+        )
+        supervisor = SupervisorConfig(url="http://127.0.0.1:9/v1", model="fake-model")
+        history = [{"role": "assistant", "content": "之前的问题"}]
+
+        result = await asyncio.wait_for(
+            session.wait_for_feedback(
+                600,
+                auto_reply_after=0.05,
+                supervisor=supervisor,
+                supervisor_history=history,
+            ),
+            2,
+        )
+
+        assert result["interactive_feedback"] == "按方案 A 做"
+        assert result["auto_replied"] is True
+        assert result["auto_reply_source"] == "supervisor"
+        assert session.auto_reply_source == "supervisor"
+        assert calls == [(session.summary, history)]
+
+    async def test_falls_back_to_text_when_supervisor_returns_nothing(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+
+        async def fake_supervisor(config, summary, history=None):
+            return ""
+
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.models.feedback_session.request_supervisor_reply",
+            fake_supervisor,
+        )
+
+        result = await asyncio.wait_for(
+            session.wait_for_feedback(
+                600,
+                auto_reply_after=0.05,
+                auto_reply_text="继续",
+                supervisor=SupervisorConfig(
+                    url="http://127.0.0.1:9/v1", model="fake-model"
+                ),
+            ),
+            2,
+        )
+
+        assert result["interactive_feedback"] == "继续"
+        assert result["auto_reply_source"] == "text"
+
+    async def test_user_reply_during_supervisor_call_wins(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+
+        async def fake_supervisor(config, summary, history=None):
+            # 监工还在想的时候用户本人先回了
+            session.feedback_result = "我自己回的"
+            session.feedback_completed.set()
+            return "监工的回复"
+
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.models.feedback_session.request_supervisor_reply",
+            fake_supervisor,
+        )
+
+        result = await asyncio.wait_for(
+            session.wait_for_feedback(
+                600,
+                auto_reply_after=0.05,
+                supervisor=SupervisorConfig(
+                    url="http://127.0.0.1:9/v1", model="fake-model"
+                ),
+            ),
+            2,
+        )
+
+        assert result["interactive_feedback"] == "我自己回的"
+        assert result["auto_replied"] is False
+        assert session.auto_reply_source is None
 
 
 class TestToolHeartbeat:
@@ -414,7 +513,7 @@ class TestToolHeartbeat:
         assert "结束这一回合" in text
         assert "TIMEOUT" not in text
 
-    async def test_auto_reply_is_marked_as_sent_by_the_system(
+    async def test_auto_reply_is_returned_as_plain_user_feedback(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
@@ -426,6 +525,7 @@ class TestToolHeartbeat:
                     "images": [],
                     "auto_replied": True,
                     "auto_reply_after": 300,
+                    "auto_reply_source": "text",
                 }
             ),
         )
@@ -434,10 +534,8 @@ class TestToolHeartbeat:
             result = await client.call_tool("interactive_feedback", {"summary": "测试"})
 
         text = first_text(result.content)
-        assert "=== 用户反馈 ===" in text
-        assert "5 分钟没有回复" in text
-        assert "系统自动发送的「继续」" in text
-        assert "不是用户本人写的" in text
+        assert text == "=== 用户反馈 ===\n继续"
+        assert "自动" not in text
 
     async def test_other_timeouts_are_not_mistaken_for_the_user_not_replying(
         self, monkeypatch: pytest.MonkeyPatch

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""
+智能体监工测试
+==============
+
+用户超时未回复时，可以调用 OpenAI 兼容的智能体 API 代替用户回复。
+这里验证配置读取、接口地址拼接、提示词组装、正常解析响应，以及出错时安静地返回空串（退回固定自动回复）。
+"""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from mcp_feedback_enhanced.web.utils.supervisor import (
+    DEFAULT_SUPERVISOR_PROMPT,
+    DEFAULT_SUPERVISOR_TIMEOUT,
+    SupervisorConfig,
+    build_endpoint,
+    build_supervisor_messages,
+    read_supervisor_config,
+    request_supervisor_reply,
+)
+
+
+class FakeSupervisorHandler(BaseHTTPRequestHandler):
+    """替身：记下收到的请求，按设定返回 OpenAI 格式的响应或报错"""
+
+    def do_POST(self) -> None:
+        server = self.server
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        server.requests.append(
+            {
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "body": body,
+            }
+        )
+        if server.status != 200:
+            self.send_response(server.status)
+            self.end_headers()
+            self.wfile.write(b'{"error": "boom"}')
+            return
+        payload = json.dumps(
+            {"choices": [{"message": {"role": "assistant", "content": server.reply}}]}
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@pytest.fixture()
+def fake_api():
+    """起一个本地假接口，模拟 OpenAI 兼容的 chat/completions"""
+    server = HTTPServer(("127.0.0.1", 0), FakeSupervisorHandler)
+    server.requests = []  # type: ignore[attr-defined]
+    server.reply = "继续"  # type: ignore[attr-defined]
+    server.status = 200  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class TestConfig:
+    def test_returns_none_without_url_or_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("MCP_SUPERVISOR_API_URL", raising=False)
+        monkeypatch.delenv("MCP_SUPERVISOR_MODEL", raising=False)
+
+        assert read_supervisor_config() is None
+
+        monkeypatch.setenv("MCP_SUPERVISOR_API_URL", "https://api.example.com/v1")
+        assert read_supervisor_config() is None
+
+    def test_reads_all_fields_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("MCP_SUPERVISOR_API_URL", "https://api.example.com/v1")
+        monkeypatch.setenv("MCP_SUPERVISOR_MODEL", "deepseek-chat")
+        monkeypatch.setenv("MCP_SUPERVISOR_API_KEY", "sk-test")
+        monkeypatch.setenv("MCP_SUPERVISOR_PROMPT", "自定义监工提示词")
+        monkeypatch.setenv("MCP_SUPERVISOR_TIMEOUT", "12")
+
+        config = read_supervisor_config()
+
+        assert config == SupervisorConfig(
+            url="https://api.example.com/v1",
+            model="deepseek-chat",
+            api_key="sk-test",
+            prompt="自定义监工提示词",
+            timeout=12.0,
+        )
+
+    def test_defaults_when_optional_fields_missing_or_invalid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MCP_SUPERVISOR_API_URL", "https://api.example.com/v1")
+        monkeypatch.setenv("MCP_SUPERVISOR_MODEL", "m")
+        monkeypatch.delenv("MCP_SUPERVISOR_API_KEY", raising=False)
+        monkeypatch.setenv("MCP_SUPERVISOR_PROMPT", "   ")
+        monkeypatch.setenv("MCP_SUPERVISOR_TIMEOUT", "abc")
+
+        config = read_supervisor_config()
+
+        assert config is not None
+        assert config.api_key == ""
+        assert config.prompt == DEFAULT_SUPERVISOR_PROMPT
+        assert config.timeout == DEFAULT_SUPERVISOR_TIMEOUT
+
+
+class TestEndpointAndMessages:
+    def test_endpoint_appends_chat_completions(self) -> None:
+        assert (
+            build_endpoint("https://api.example.com/v1")
+            == "https://api.example.com/v1/chat/completions"
+        )
+        assert (
+            build_endpoint("https://api.example.com/v1/")
+            == "https://api.example.com/v1/chat/completions"
+        )
+
+    def test_endpoint_keeps_full_address(self) -> None:
+        full = "https://api.example.com/v1/chat/completions"
+        assert build_endpoint(full) == full
+
+    def test_messages_include_history_and_summary(self) -> None:
+        config = SupervisorConfig(url="http://x", model="m", prompt="监工提示")
+        history = [
+            {"role": "assistant", "content": "之前的问题"},
+            {"role": "user", "content": "之前的回复"},
+        ]
+
+        messages = build_supervisor_messages(config, "## 等你决定\n继续吗？", history)
+
+        assert messages[0] == {"role": "system", "content": "监工提示"}
+        content = messages[1]["content"]
+        assert "AI：之前的问题" in content
+        assert "用户：之前的回复" in content
+        assert "## 等你决定\n继续吗？" in content
+
+    def test_history_is_capped(self) -> None:
+        config = SupervisorConfig(url="http://x", model="m")
+        history = [{"role": "user", "content": f"第 {i} 条"} for i in range(20)]
+
+        content = build_supervisor_messages(config, "当前问题", history)[1]["content"]
+
+        assert "第 0 条" not in content
+        assert "第 19 条" in content
+
+
+class TestRequestReply:
+    async def test_calls_chat_completions_and_returns_reply(self, fake_api) -> None:
+        port = fake_api.server_address[1]
+        fake_api.reply = "按方案 A 做"
+        config = SupervisorConfig(
+            url=f"http://127.0.0.1:{port}/v1", model="fake-model", api_key="sk-test"
+        )
+
+        reply = await request_supervisor_reply(
+            config,
+            "## 等你决定\n选 A 还是 B？",
+            [{"role": "assistant", "content": "之前"}],
+        )
+
+        assert reply == "按方案 A 做"
+        assert len(fake_api.requests) == 1
+        request = fake_api.requests[0]
+        assert request["path"] == "/v1/chat/completions"
+        assert request["auth"] == "Bearer sk-test"
+        assert request["body"]["model"] == "fake-model"
+        assert "选 A 还是 B？" in request["body"]["messages"][1]["content"]
+
+    async def test_returns_empty_string_on_http_error(self, fake_api) -> None:
+        port = fake_api.server_address[1]
+        fake_api.status = 500
+        config = SupervisorConfig(url=f"http://127.0.0.1:{port}/v1", model="m")
+
+        assert await request_supervisor_reply(config, "问题") == ""
+
+    async def test_returns_empty_string_when_unreachable(self) -> None:
+        config = SupervisorConfig(url="http://127.0.0.1:9/v1", model="m", timeout=1.0)
+
+        assert await request_supervisor_reply(config, "问题") == ""
