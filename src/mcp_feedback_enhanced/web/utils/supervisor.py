@@ -124,7 +124,11 @@ def _post_chat_completion(
             "stream": False,
         }
     ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+    # 带上明确的 User-Agent：部分网关（如 Cloudflare 浏览器完整性检查）会拦截默认的 Python-urllib
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "gl-mcp-feedback-supervisor/1.0",
+    }
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
     request = urllib.request.Request(

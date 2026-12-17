@@ -35,6 +35,7 @@ class FakeSupervisorHandler(BaseHTTPRequestHandler):
             {
                 "path": self.path,
                 "auth": self.headers.get("Authorization"),
+                "user_agent": self.headers.get("User-Agent"),
                 "body": body,
             }
         )
@@ -177,6 +178,7 @@ class TestRequestReply:
         request = fake_api.requests[0]
         assert request["path"] == "/v1/chat/completions"
         assert request["auth"] == "Bearer sk-test"
+        assert request["user_agent"] == "gl-mcp-feedback-supervisor/1.0"
         assert request["body"]["model"] == "fake-model"
         assert "选 A 还是 B？" in request["body"]["messages"][1]["content"]
 
