@@ -21,6 +21,7 @@ from mcp_feedback_enhanced.web.utils.supervisor import (
     build_supervisor_messages,
     read_supervisor_config,
     request_supervisor_reply,
+    truncate_middle,
 )
 
 
@@ -39,13 +40,20 @@ class FakeSupervisorHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
+        if server.fail_times > 0:
+            server.fail_times -= 1
+            self.send_response(server.fail_status)
+            self.end_headers()
+            self.wfile.write(b'{"error": "boom"}')
+            return
         if server.status != 200:
             self.send_response(server.status)
             self.end_headers()
             self.wfile.write(b'{"error": "boom"}')
             return
+        reply = server.reply_queue.pop(0) if server.reply_queue else server.reply
         payload = json.dumps(
-            {"choices": [{"message": {"role": "assistant", "content": server.reply}}]}
+            {"choices": [{"message": {"role": "assistant", "content": reply}}]}
         ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -64,6 +72,9 @@ def fake_api():
     server.requests = []  # type: ignore[attr-defined]
     server.reply = "继续"  # type: ignore[attr-defined]
     server.status = 200  # type: ignore[attr-defined]
+    server.fail_times = 0  # type: ignore[attr-defined]
+    server.fail_status = 500  # type: ignore[attr-defined]
+    server.reply_queue = []  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -302,12 +313,81 @@ class TestRequestReply:
         assert "别动数据库迁移" in user_content
         assert "【项目概况】" in user_content
 
-    async def test_returns_empty_string_on_http_error(self, fake_api) -> None:
+    async def test_returns_empty_string_on_http_error(
+        self, fake_api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.utils.supervisor.SUPERVISOR_RETRY_BACKOFF", 0
+        )
         port = fake_api.server_address[1]
         fake_api.status = 500
         config = SupervisorConfig(url=f"http://127.0.0.1:{port}/v1", model="m")
 
         assert await request_supervisor_reply(config, "问题") == ""
+        # 5xx 会重试，最多尝试 3 次
+        assert len(fake_api.requests) == 3
+
+    async def test_retries_on_server_error_then_succeeds(
+        self, fake_api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.utils.supervisor.SUPERVISOR_RETRY_BACKOFF", 0
+        )
+        port = fake_api.server_address[1]
+        fake_api.fail_times = 2
+        fake_api.reply = "按方案 A 做"
+        config = SupervisorConfig(url=f"http://127.0.0.1:{port}/v1", model="m")
+
+        reply = await request_supervisor_reply(config, "问题")
+
+        assert reply == "按方案 A 做"
+        assert len(fake_api.requests) == 3
+
+    async def test_does_not_retry_on_client_error(
+        self, fake_api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.utils.supervisor.SUPERVISOR_RETRY_BACKOFF", 0
+        )
+        port = fake_api.server_address[1]
+        fake_api.fail_times = 1
+        fake_api.fail_status = 400
+        config = SupervisorConfig(url=f"http://127.0.0.1:{port}/v1", model="m")
+
+        assert await request_supervisor_reply(config, "问题") == ""
+        assert len(fake_api.requests) == 1
+
+    async def test_retries_on_empty_reply(
+        self, fake_api, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.utils.supervisor.SUPERVISOR_RETRY_BACKOFF", 0
+        )
+        port = fake_api.server_address[1]
+        fake_api.reply_queue = ["", "  ", "第二次终于有内容"]
+        config = SupervisorConfig(url=f"http://127.0.0.1:{port}/v1", model="m")
+
+        assert await request_supervisor_reply(config, "问题") == "第二次终于有内容"
+        assert len(fake_api.requests) == 3
+
+    def test_truncates_long_history_and_summary_but_keeps_tail(self) -> None:
+        assert truncate_middle("短文本", 10) == "短文本"
+        config = SupervisorConfig(url="http://x", model="m")
+        long_history = "A" * 5000
+        summary = "B" * 10000 + "\n## 等你决定\n选 A 还是 B？"
+
+        content = build_supervisor_messages(
+            config,
+            summary,
+            history=[{"role": "assistant", "content": long_history}],
+        )[1]["content"]
+
+        assert "中间已截断" in content
+        # 摘要末尾的决策点必须保留下来
+        assert "## 等你决定\n选 A 还是 B？" in content
+        # 历史每条被截断到上限附近
+        assert "A" * 2000 not in content
+        assert len(content) < 8000
 
     async def test_returns_empty_string_when_unreachable(self) -> None:
         config = SupervisorConfig(url="http://127.0.0.1:9/v1", model="m", timeout=1.0)

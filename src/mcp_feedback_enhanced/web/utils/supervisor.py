@@ -10,6 +10,7 @@
 import asyncio
 import json
 import os
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
@@ -45,6 +46,16 @@ DEFAULT_SUPERVISOR_PROMPT = (
 DEFAULT_SUPERVISOR_TIMEOUT = 30.0
 # 传给监工的历史对话最多保留几条（每条是一轮 AI 摘要或用户回复）
 MAX_HISTORY_MESSAGES = 6
+# 历史对话每条最多保留多少字符
+MAX_HISTORY_ITEM_CHARS = 1200
+# 当前等待回复的 AI 摘要最多保留多少字符
+MAX_SUMMARY_CHARS = 4000
+# 调用监工 API 最多尝试几次（网络错误、超时、429/5xx 或空回复时重试）
+SUPERVISOR_MAX_ATTEMPTS = 3
+# 重试前等待的基准秒数（按第几次尝试递增：0.5s、1.0s）
+SUPERVISOR_RETRY_BACKOFF = 0.5
+# 这些 HTTP 状态码值得重试，其余 4xx 重试也没用
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,26 @@ def build_endpoint(url: str) -> str:
     return trimmed + "/chat/completions"
 
 
+def truncate_middle(text: str, limit: int) -> str:
+    """把过长的文字截断，保留开头和结尾
+
+    AI 摘要里「等你决定」通常在末尾，只截开头会把最关键的决策点丢掉，
+    所以超长时保留前面约 40%、后面约 60%，中间用标记代替。
+
+    Args:
+        text: 原文字
+        limit: 最多保留的字符数
+
+    Returns:
+        截断后的文字，没超长时原样返回
+    """
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.4)
+    tail = limit - head
+    return text[:head].rstrip() + "\n…（中间已截断）…\n" + text[-tail:].lstrip()
+
+
 def build_supervisor_messages(
     config: SupervisorConfig,
     summary: str,
@@ -131,7 +162,10 @@ def build_supervisor_messages(
         lines.append("【之前的对话】")
         for item in recent:
             speaker = "AI" if item.get("role") == "assistant" else "用户"
-            lines.append(f"{speaker}：{item.get('content', '')}")
+            content = truncate_middle(
+                str(item.get("content", "")), MAX_HISTORY_ITEM_CHARS
+            )
+            lines.append(f"{speaker}：{content}")
         lines.append("")
     extra = user_prompt.strip()
     if extra:
@@ -139,7 +173,7 @@ def build_supervisor_messages(
         lines.append(extra)
         lines.append("")
     lines.append("【当前等待你回复的提问】")
-    lines.append(summary)
+    lines.append(truncate_middle(summary, MAX_SUMMARY_CHARS))
     return [
         {"role": "system", "content": config.prompt},
         {"role": "user", "content": "\n".join(lines)},
@@ -199,8 +233,23 @@ async def request_supervisor_reply(
     messages = build_supervisor_messages(
         config, summary, history, user_prompt, project_context
     )
-    try:
-        return await asyncio.to_thread(_post_chat_completion, config, messages)
-    except Exception as e:
-        debug_log(f"调用智能体监工失败: {e}")
-        return ""
+    last_error = ""
+    for attempt in range(1, SUPERVISOR_MAX_ATTEMPTS + 1):
+        try:
+            reply = await asyncio.to_thread(_post_chat_completion, config, messages)
+        except urllib.error.HTTPError as e:
+            last_error = f"HTTP {e.code}"
+            if e.code not in _RETRYABLE_STATUS:
+                debug_log(f"调用智能体监工失败（不重试）: {e}")
+                return ""
+        except Exception as e:
+            last_error = str(e)
+        else:
+            if reply:
+                return reply
+            last_error = "空回复"
+        if attempt < SUPERVISOR_MAX_ATTEMPTS:
+            debug_log(f"调用智能体监工失败（第 {attempt} 次）：{last_error}，准备重试")
+            await asyncio.sleep(SUPERVISOR_RETRY_BACKOFF * attempt)
+    debug_log(f"调用智能体监工失败，已尝试 {SUPERVISOR_MAX_ATTEMPTS} 次: {last_error}")
+    return ""
