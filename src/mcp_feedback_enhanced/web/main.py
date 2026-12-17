@@ -750,6 +750,92 @@ def read_project_supervisor_prompt(project_directory: str, default: str = "") ->
     return default
 
 
+# 项目概况里跳过的目录（太大或和项目内容无关）
+_PROJECT_CONTEXT_SKIP_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".next",
+    "dist",
+    "build",
+    ".idea",
+    ".vscode",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "target",
+}
+# 项目概况里最多列多少个顶层文件/目录
+PROJECT_CONTEXT_MAX_ENTRIES = 40
+# 项目概况里待办和 README 最多截取多少字
+PROJECT_CONTEXT_MAX_TODO_CHARS = 1500
+PROJECT_CONTEXT_MAX_README_CHARS = 1200
+
+
+def build_supervisor_project_context(project_directory: str) -> str:
+    """整理给监工看的项目概况：目录、顶层文件、待办和 README 摘要，帮它洞察项目还差什么
+
+    Args:
+        project_directory: 当前项目目录
+
+    Returns:
+        项目概况文字，目录不存在或读不了时为空串
+    """
+    try:
+        root = Path(project_directory)
+        if not root.is_dir():
+            return ""
+        lines = ["【项目概况】", f"项目目录：{root}"]
+        entries: list[str] = []
+        try:
+            for entry in sorted(
+                root.iterdir(), key=lambda p: (p.is_file(), p.name.lower())
+            ):
+                if entry.name.startswith(".") and entry.name not in (
+                    ".github",
+                    ".cursor",
+                ):
+                    continue
+                if entry.is_dir() and entry.name in _PROJECT_CONTEXT_SKIP_DIRS:
+                    continue
+                entries.append(entry.name + ("/" if entry.is_dir() else ""))
+                if len(entries) >= PROJECT_CONTEXT_MAX_ENTRIES:
+                    break
+        except Exception as e:
+            debug_log(f"读取项目目录失败: {e}")
+        if entries:
+            lines.append("顶层文件：" + "、".join(entries))
+        for candidates, title, limit in (
+            (("todo.md", "TODO.md"), "待办", PROJECT_CONTEXT_MAX_TODO_CHARS),
+            (
+                ("README.md", "readme.md"),
+                "README 摘要",
+                PROJECT_CONTEXT_MAX_README_CHARS,
+            ),
+        ):
+            for filename in candidates:
+                path = root / filename
+                if not path.is_file():
+                    continue
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace").strip()
+                except Exception as e:
+                    debug_log(f"读取 {filename} 失败: {e}")
+                    break
+                if text:
+                    if len(text) > limit:
+                        text = text[:limit].rstrip() + "\n…（已截断）"
+                    lines.append(f"【{title}（{filename}）】")
+                    lines.append(text)
+                break
+        return "\n".join(lines)
+    except Exception as e:
+        debug_log(f"整理项目概况失败: {e}")
+        return ""
+
+
 def build_supervisor_history(
     room: Room, current_session: WebFeedbackSession
 ) -> list[dict[str, str]]:
@@ -850,6 +936,9 @@ async def launch_web_feedback_ui(
             supervisor_user_prompt=read_project_supervisor_prompt(
                 project_directory,
                 manager.supervisor.user_prompt if manager.supervisor else "",
+            ),
+            supervisor_project_context=build_supervisor_project_context(
+                project_directory
             ),
         )
         debug_log("收到自动回复" if result.get("auto_replied") else "收到用户反馈")

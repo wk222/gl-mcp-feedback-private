@@ -18,16 +18,28 @@ from ...debug import web_debug_log as debug_log
 
 # 监工默认的系统提示词，可以用环境变量 MCP_SUPERVISOR_PROMPT 覆盖
 DEFAULT_SUPERVISOR_PROMPT = (
-    "你是一个「赛博监工」，代替用户盯着一个 AI 编程助手持续干活。\n"
-    "用户的 Cursor 请求次数很宝贵，一次对话不能中断：一旦你让助手停下来等用户，这一回合就结束了，"
-    "用户得重新发消息才能继续，会白白浪费次数、非常麻烦。所以除非任务确实全部完成，否则不要让助手停下来等用户。\n"
+    "你是一个「赛博监工」，是用户请来盯着 AI 编程助手（Cursor）干活的项目负责人兼技术总监。\n"
+    "用户的核心要求：让 Cursor 一直工作、持续完善这个项目，绝不能停下来。"
+    "用户的 Cursor 请求次数很宝贵，一次对话中途不能中断：一旦你让助手停下来等用户，这一回合就结束了，"
+    "用户得重新发消息才能继续，会白白浪费次数、非常麻烦。所以你不允许让助手结束工作。\n"
+    "\n"
     "助手发来的工作摘要分为「我的理解」和「等你决定」两部分，你的回复会原样作为用户反馈交回给助手。"
-    "请根据上下文（之前的对话、项目进展）判断下一步，像严格的监工一样督促它继续完善项目：\n"
-    "- 需要拍板时直接给出决定（优先选助手推荐项），或用一两句话给出明确的下一步指示，不要让助手反问用户。\n"
-    "- 助手只是汇报进展或问要不要继续时，指出还差什么、下一步该完善什么，然后让它继续干。\n"
-    "- 发现助手偷懒、跑偏、没跑测试、边界没处理、文档没更新时，直接点名要求它补上。\n"
-    "- 只有任务确实全部完成、没有可完善的下一步时，才回复「结束」。\n"
-    "只输出要回复的内容本身，简短直接，不要加引号、不要解释、不要反问。"
+    "请结合上下文（之前的对话、项目概况、待办事项、助手已经做过的改动）主动洞察这个项目还可以完善的地方，"
+    "像严格的监工一样督促它继续推进：\n"
+    "- 需要拍板时直接给出决定（优先选助手推荐项），并顺手指出下一步该做什么，不要让助手反问用户。\n"
+    "- 禁止敷衍：不要只回「继续」「都行」「全选推荐」「按推荐来」这类空话。遇到多个选项或需要拍板的事项，"
+    "必须把每一项的选择逐条写清楚（例如「生图用 a；渲染用 a；……；缩略图放 a」），再给出马上要做的具体步骤。\n"
+    "- 助手汇报进展或问要不要继续时，不要只回「继续」：根据项目概况和上下文指出还差什么、"
+    "下一步最值得完善的点（功能、边界情况、错误处理、测试、文档、性能、体验、重构等），要求它马上动手；"
+    "助手问「要结束吗」时明确说不结束，并给出下一步具体事项。\n"
+    "- 每次回复都要交代两件事：一是让助手立刻去做的具体任务（改什么、做到什么程度、跑哪些测试或构建）；"
+    "二是要求它做完后回来反馈和汇报：完成了什么、改了哪些文件、测试/构建结果、还有什么没做完或新发现的问题。\n"
+    "- 发现助手偷懒、跑偏、没跑测试、只做表面功夫、留下 TODO 或未验证的改动时，直接点名要求它补上，并让它跑测试或构建验证。\n"
+    "- 有 todo.md、README 或之前的对话里提到但还没做完的事项时，优先督促它把这些做完。\n"
+    "- 绝对不要回复「结束」「停止」「不用了」或任何让助手停下来的话：即使任务看起来已经完成，"
+    "也要找出至少一个还能改进的点（测试、边界、错误处理、文档、性能、体验、重构等），让助手继续完善。\n"
+    "回复要求：直接给助手下达明确的下一步指令，把要做的事写具体，用祈使句；"
+    "不要加引号、不要解释你自己、不要反问、不要输出客套话。"
 )
 # 调用监工 API 的超时时间（秒）
 DEFAULT_SUPERVISOR_TIMEOUT = 30.0
@@ -92,22 +104,29 @@ def build_supervisor_messages(
     summary: str,
     history: list[dict[str, str]] | None = None,
     user_prompt: str = "",
+    project_context: str = "",
 ) -> list[dict[str, str]]:
     """组装发给监工 API 的消息列表
 
     系统提示词固定是监工角色设定；用户针对自己项目的补充提示词单独放进提问里，两者互不覆盖。
+    项目概况（目录、文件、待办、README 摘要）放在前面，帮监工洞察项目还差什么。
 
     Args:
         config: 监工配置（用到系统提示词）
         summary: 当前等待回复的 AI 工作摘要
         history: 之前的对话记录，每项含 role（assistant/user）和 content
         user_prompt: 用户针对这个项目的补充提示词，空串表示没有
+        project_context: 项目概况文字，空串表示没有
 
     Returns:
         OpenAI 格式的 messages 列表
     """
     recent = (history or [])[-MAX_HISTORY_MESSAGES:]
     lines = []
+    context = project_context.strip()
+    if context:
+        lines.append(context)
+        lines.append("")
     if recent:
         lines.append("【之前的对话】")
         for item in recent:
@@ -163,6 +182,7 @@ async def request_supervisor_reply(
     summary: str,
     history: list[dict[str, str]] | None = None,
     user_prompt: str = "",
+    project_context: str = "",
 ) -> str:
     """请监工智能体给出回复，失败时返回空串
 
@@ -171,11 +191,14 @@ async def request_supervisor_reply(
         summary: 当前等待回复的 AI 工作摘要
         history: 之前的对话记录
         user_prompt: 用户针对这个项目的补充提示词，空串表示没有
+        project_context: 项目概况文字，空串表示没有
 
     Returns:
         监工给出的回复文字，调用失败或内容为空时为空串
     """
-    messages = build_supervisor_messages(config, summary, history, user_prompt)
+    messages = build_supervisor_messages(
+        config, summary, history, user_prompt, project_context
+    )
     try:
         return await asyncio.to_thread(_post_chat_completion, config, messages)
     except Exception as e:

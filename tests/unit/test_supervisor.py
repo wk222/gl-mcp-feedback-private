@@ -126,6 +126,13 @@ class TestConfig:
         assert "次数" in DEFAULT_SUPERVISOR_PROMPT
         assert "中断" in DEFAULT_SUPERVISOR_PROMPT
         assert "完善" in DEFAULT_SUPERVISOR_PROMPT
+        assert "洞察" in DEFAULT_SUPERVISOR_PROMPT
+        # 不允许让助手结束
+        assert "绝对不要回复「结束」" in DEFAULT_SUPERVISOR_PROMPT
+        assert "让助手继续完善" in DEFAULT_SUPERVISOR_PROMPT
+        # 禁止「全选推荐」这类敷衍回复，要求布置任务并让助手做完反馈和汇报
+        assert "全选推荐" in DEFAULT_SUPERVISOR_PROMPT
+        assert "反馈和汇报" in DEFAULT_SUPERVISOR_PROMPT
 
 
 class TestEndpointAndMessages:
@@ -189,6 +196,19 @@ class TestEndpointAndMessages:
 
         assert "【用户对这个项目的额外要求】" not in content
 
+    def test_project_context_comes_before_history(self) -> None:
+        config = SupervisorConfig(url="http://x", model="m")
+
+        content = build_supervisor_messages(
+            config,
+            "当前问题",
+            history=[{"role": "assistant", "content": "之前的问题"}],
+            project_context="【项目概况】\n项目目录：/tmp/demo",
+        )[1]["content"]
+
+        assert "【项目概况】" in content
+        assert content.index("【项目概况】") < content.index("【之前的对话】")
+
 
 class TestProjectPrompt:
     def test_reads_prompt_file_from_project_directory(self, tmp_path) -> None:
@@ -213,6 +233,46 @@ class TestProjectPrompt:
         )
         assert read_project_supervisor_prompt(str(tmp_path), "默认要求") == "默认要求"
 
+    def test_project_context_lists_files_todo_and_readme(self, tmp_path) -> None:
+        from mcp_feedback_enhanced.web.main import build_supervisor_project_context
+
+        (tmp_path / "src").mkdir()
+        (tmp_path / "a.py").write_text("print(1)", encoding="utf-8")
+        (tmp_path / "todo.md").write_text("- 补单元测试\n- 写文档", encoding="utf-8")
+        (tmp_path / "README.md").write_text("# Demo 项目\n这是说明", encoding="utf-8")
+        (tmp_path / "node_modules").mkdir()
+        (tmp_path / ".git").mkdir()
+
+        context = build_supervisor_project_context(str(tmp_path))
+
+        assert "【项目概况】" in context
+        assert "src/" in context
+        assert "a.py" in context
+        assert "【待办（todo.md）】" in context
+        assert "补单元测试" in context
+        assert "【README 摘要（README.md）】" in context
+        assert "Demo 项目" in context
+        assert "node_modules" not in context
+        assert ".git" not in context
+
+    def test_project_context_truncates_and_handles_missing_directory(
+        self, tmp_path
+    ) -> None:
+        from mcp_feedback_enhanced.web.main import (
+            PROJECT_CONTEXT_MAX_TODO_CHARS,
+            build_supervisor_project_context,
+        )
+
+        (tmp_path / "todo.md").write_text("待办" * 2000, encoding="utf-8")
+
+        context = build_supervisor_project_context(str(tmp_path))
+
+        assert "已截断" in context
+        assert len(context) < PROJECT_CONTEXT_MAX_TODO_CHARS + 200
+
+        missing = tmp_path / "not-exist"
+        assert build_supervisor_project_context(str(missing)) == ""
+
 
 class TestRequestReply:
     async def test_calls_chat_completions_and_returns_reply(self, fake_api) -> None:
@@ -227,6 +287,7 @@ class TestRequestReply:
             "## 等你决定\n选 A 还是 B？",
             [{"role": "assistant", "content": "之前"}],
             user_prompt="别动数据库迁移",
+            project_context="【项目概况】\n项目目录：/tmp/demo",
         )
 
         assert reply == "按方案 A 做"
@@ -239,6 +300,7 @@ class TestRequestReply:
         user_content = request["body"]["messages"][1]["content"]
         assert "选 A 还是 B？" in user_content
         assert "别动数据库迁移" in user_content
+        assert "【项目概况】" in user_content
 
     async def test_returns_empty_string_on_http_error(self, fake_api) -> None:
         port = fake_api.server_address[1]

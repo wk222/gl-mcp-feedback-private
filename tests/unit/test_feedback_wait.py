@@ -302,10 +302,12 @@ class TestAutoReply:
         self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         speed_up(monkeypatch, session, interval=0.05, wait=5)
-        calls: list[tuple[str, list[dict[str, str]] | None, str]] = []
+        calls: list[tuple[str, list[dict[str, str]] | None, str, str]] = []
 
-        async def fake_supervisor(config, summary, history=None, user_prompt=""):
-            calls.append((summary, history, user_prompt))
+        async def fake_supervisor(
+            config, summary, history=None, user_prompt="", project_context=""
+        ):
+            calls.append((summary, history, user_prompt, project_context))
             return "按方案 A 做"
 
         monkeypatch.setattr(
@@ -322,6 +324,7 @@ class TestAutoReply:
                 supervisor=supervisor,
                 supervisor_history=history,
                 supervisor_user_prompt="优先保证测试通过",
+                supervisor_project_context="【项目概况】\n项目目录：/tmp/demo",
             ),
             2,
         )
@@ -330,14 +333,23 @@ class TestAutoReply:
         assert result["auto_replied"] is True
         assert result["auto_reply_source"] == "supervisor"
         assert session.auto_reply_source == "supervisor"
-        assert calls == [(session.summary, history, "优先保证测试通过")]
+        assert calls == [
+            (
+                session.summary,
+                history,
+                "优先保证测试通过",
+                "【项目概况】\n项目目录：/tmp/demo",
+            )
+        ]
 
     async def test_falls_back_to_text_when_supervisor_returns_nothing(
         self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         speed_up(monkeypatch, session, interval=0.05, wait=5)
 
-        async def fake_supervisor(config, summary, history=None, user_prompt=""):
+        async def fake_supervisor(
+            config, summary, history=None, user_prompt="", project_context=""
+        ):
             return ""
 
         monkeypatch.setattr(
@@ -365,7 +377,9 @@ class TestAutoReply:
     ) -> None:
         speed_up(monkeypatch, session, interval=0.05, wait=5)
 
-        async def fake_supervisor(config, summary, history=None, user_prompt=""):
+        async def fake_supervisor(
+            config, summary, history=None, user_prompt="", project_context=""
+        ):
             # 监工还在想的时候用户本人先回了
             session.feedback_result = "我自己回的"
             session.feedback_completed.set()
