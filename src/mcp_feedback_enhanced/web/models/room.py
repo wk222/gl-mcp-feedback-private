@@ -192,6 +192,8 @@ class Room:
             session.feedback_completed.set()
         self.ended_at = time.time()
         self.ended_status = TurnStatus.COMPLETED
+        # 这次等待已经结束：下一回合重新开始计时，不能沿用这个过期的时间点
+        self.unanswered_since = None
         self.touch()
         debug_log(f"房间 {self.room_id} 连续没有回复，自动结束")
         return True
@@ -230,6 +232,8 @@ class Room:
             return False
         self.ended_at = time.time()
         self.ended_status = status
+        # 回合结束了，下一个回合是用户新发的消息，连续没有回复的计时清零
+        self.unanswered_since = None
         self.touch()
         debug_log(f"房间 {self.room_id} 的对话回合结束: {status}")
         return True
@@ -238,6 +242,8 @@ class Room:
         """对话又动起来了（再次提问，或者 AI 又在调用工具）：撤销已结束标记"""
         if self.ended_at is not None:
             debug_log(f"房间 {self.room_id} 的对话又动起来了，撤销已结束标记")
+            # 上一个回合已经结束，新回合重新开始计算连续没有回复的时间
+            self.unanswered_since = None
         self.ended_at = None
         self.ended_status = None
 

@@ -785,6 +785,11 @@ async def launch_web_feedback_ui(
     except TimeoutError:
         debug_log("会话超时")
         raise
+    except asyncio.CancelledError:
+        # AI 的调用被取消（比如用户改在 Cursor 里直接发消息）：这次等待作废，下次重新计时
+        room.mark_user_replied()
+        debug_log("会话等待被取消，连续没有回复的计时清零")
+        raise
     except Exception as e:
         debug_log(f"会话发生错误: {e}")
         raise

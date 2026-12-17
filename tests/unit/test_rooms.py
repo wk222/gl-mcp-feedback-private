@@ -175,6 +175,23 @@ class TestRoom:
         assert session.feedback_completed.is_set()
         assert room.ended_at is not None
         assert room.ended_status == TurnStatus.COMPLETED
+        assert room.unanswered_since is None, "结束后不能留下过期的时间点"
+
+        # 下一回合是用户新发的消息，重新开始计时，不会立刻又判成超时
+        next_session = room.create_session("/tmp/project", "下一问")
+        assert room.unanswered_since == next_session.created_at
+
+    def test_turn_end_resets_the_unanswered_clock(self):
+        room = Room(CONVERSATION_A)
+        session = room.create_session("/tmp/project", "摘要")
+        assert room.unanswered_since == session.created_at
+        session.close_with_queued_messages(0)
+
+        assert room.end_turn(TurnStatus.COMPLETED) is True
+
+        assert room.unanswered_since is None
+        next_session = room.create_session("/tmp/project", "下一问")
+        assert room.unanswered_since == next_session.created_at
 
     def test_page_title(self):
         room = Room(CONVERSATION_A)
@@ -664,6 +681,55 @@ class TestLaunchEndToEnd:
         assert room.ended_status == TurnStatus.COMPLETED
         assert room.current_session is not None
         assert not room.current_session.is_awaiting_feedback()
+        assert room.unanswered_since is None
+
+    async def test_after_no_reply_limit_the_next_turn_waits_again(
+        self, live_manager: tuple[WebUIManager, list[str]]
+    ):
+        manager, opened_urls = live_manager
+        manager.max_no_reply_seconds = 20
+        room = manager.get_or_create_room(CONVERSATION_A)
+        room.unanswered_since = time.time() - 100
+
+        with pytest.raises(FeedbackLimitReachedError):
+            await launch_web_feedback_ui(
+                "/tmp/project-a", "没人回复的提问", 30, conversation_id=CONVERSATION_A
+            )
+        assert opened_urls == []
+
+        # 下一回合重新计时：不会立刻又返回 ENDED，而是照常打开页面等待回复
+        call = asyncio.create_task(
+            launch_web_feedback_ui(
+                "/tmp/project-a", "新的提问", 30, conversation_id=CONVERSATION_A
+            )
+        )
+        await wait_until(lambda: len(opened_urls) == 1)
+        assert not call.done()
+
+        async with connect(self.websocket_url(manager, CONVERSATION_A)) as page:
+            await page.send(json.dumps(reply_message("这次的回复")))
+            result = await asyncio.wait_for(call, 10)
+        assert result["interactive_feedback"] == "这次的回复"
+
+    async def test_cancelled_wait_resets_the_unanswered_clock(
+        self, live_manager: tuple[WebUIManager, list[str]]
+    ):
+        manager, opened_urls = live_manager
+        call = asyncio.create_task(
+            launch_web_feedback_ui(
+                "/tmp/project-a", "提问", 30, conversation_id=CONVERSATION_A
+            )
+        )
+        await wait_until(lambda: len(opened_urls) == 1)
+        room = manager.get_room(CONVERSATION_A)
+        assert room is not None
+        assert room.unanswered_since is not None
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        assert room.unanswered_since is None
 
     async def test_queued_messages_go_to_their_own_conversation(
         self, live_manager: tuple[WebUIManager, list[str]]
