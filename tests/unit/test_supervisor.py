@@ -90,6 +90,7 @@ class TestConfig:
         monkeypatch.setenv("MCP_SUPERVISOR_MODEL", "deepseek-chat")
         monkeypatch.setenv("MCP_SUPERVISOR_API_KEY", "sk-test")
         monkeypatch.setenv("MCP_SUPERVISOR_PROMPT", "自定义监工提示词")
+        monkeypatch.setenv("MCP_SUPERVISOR_USER_PROMPT", "项目专属要求")
         monkeypatch.setenv("MCP_SUPERVISOR_TIMEOUT", "12")
 
         config = read_supervisor_config()
@@ -100,6 +101,7 @@ class TestConfig:
             api_key="sk-test",
             prompt="自定义监工提示词",
             timeout=12.0,
+            user_prompt="项目专属要求",
         )
 
     def test_defaults_when_optional_fields_missing_or_invalid(
@@ -116,7 +118,14 @@ class TestConfig:
         assert config is not None
         assert config.api_key == ""
         assert config.prompt == DEFAULT_SUPERVISOR_PROMPT
+        assert config.user_prompt == ""
         assert config.timeout == DEFAULT_SUPERVISOR_TIMEOUT
+
+    def test_default_prompt_is_a_cyber_supervisor(self) -> None:
+        assert "赛博监工" in DEFAULT_SUPERVISOR_PROMPT
+        assert "次数" in DEFAULT_SUPERVISOR_PROMPT
+        assert "中断" in DEFAULT_SUPERVISOR_PROMPT
+        assert "完善" in DEFAULT_SUPERVISOR_PROMPT
 
 
 class TestEndpointAndMessages:
@@ -158,6 +167,52 @@ class TestEndpointAndMessages:
         assert "第 0 条" not in content
         assert "第 19 条" in content
 
+    def test_user_prompt_does_not_override_the_system_prompt(self) -> None:
+        config = SupervisorConfig(url="http://x", model="m", prompt="监工提示")
+
+        messages = build_supervisor_messages(
+            config, "## 等你决定\n继续吗？", user_prompt="这个项目优先保证测试通过"
+        )
+
+        assert messages[0] == {"role": "system", "content": "监工提示"}
+        content = messages[1]["content"]
+        assert "【用户对这个项目的额外要求】" in content
+        assert "这个项目优先保证测试通过" in content
+        assert "## 等你决定\n继续吗？" in content
+
+    def test_empty_user_prompt_is_omitted(self) -> None:
+        config = SupervisorConfig(url="http://x", model="m")
+
+        content = build_supervisor_messages(config, "当前问题", user_prompt="  ")[1][
+            "content"
+        ]
+
+        assert "【用户对这个项目的额外要求】" not in content
+
+
+class TestProjectPrompt:
+    def test_reads_prompt_file_from_project_directory(self, tmp_path) -> None:
+        from mcp_feedback_enhanced.web.main import read_project_supervisor_prompt
+
+        (tmp_path / "gl-mcp-feedback.supervisor.md").write_text(
+            "这个项目是 FastAPI 服务，优先保证测试通过", encoding="utf-8"
+        )
+
+        assert (
+            read_project_supervisor_prompt(str(tmp_path), "环境变量里的默认")
+            == "这个项目是 FastAPI 服务，优先保证测试通过"
+        )
+
+    def test_falls_back_to_default_when_file_missing_or_blank(self, tmp_path) -> None:
+        from mcp_feedback_enhanced.web.main import read_project_supervisor_prompt
+
+        assert read_project_supervisor_prompt(str(tmp_path), "默认要求") == "默认要求"
+
+        (tmp_path / "gl-mcp-feedback.supervisor.md").write_text(
+            "   \n", encoding="utf-8"
+        )
+        assert read_project_supervisor_prompt(str(tmp_path), "默认要求") == "默认要求"
+
 
 class TestRequestReply:
     async def test_calls_chat_completions_and_returns_reply(self, fake_api) -> None:
@@ -171,6 +226,7 @@ class TestRequestReply:
             config,
             "## 等你决定\n选 A 还是 B？",
             [{"role": "assistant", "content": "之前"}],
+            user_prompt="别动数据库迁移",
         )
 
         assert reply == "按方案 A 做"
@@ -180,7 +236,9 @@ class TestRequestReply:
         assert request["auth"] == "Bearer sk-test"
         assert request["user_agent"] == "gl-mcp-feedback-supervisor/1.0"
         assert request["body"]["model"] == "fake-model"
-        assert "选 A 还是 B？" in request["body"]["messages"][1]["content"]
+        user_content = request["body"]["messages"][1]["content"]
+        assert "选 A 还是 B？" in user_content
+        assert "别动数据库迁移" in user_content
 
     async def test_returns_empty_string_on_http_error(self, fake_api) -> None:
         port = fake_api.server_address[1]

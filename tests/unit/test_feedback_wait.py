@@ -302,10 +302,10 @@ class TestAutoReply:
         self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         speed_up(monkeypatch, session, interval=0.05, wait=5)
-        calls: list[tuple[str, list[dict[str, str]] | None]] = []
+        calls: list[tuple[str, list[dict[str, str]] | None, str]] = []
 
-        async def fake_supervisor(config, summary, history=None):
-            calls.append((summary, history))
+        async def fake_supervisor(config, summary, history=None, user_prompt=""):
+            calls.append((summary, history, user_prompt))
             return "按方案 A 做"
 
         monkeypatch.setattr(
@@ -321,6 +321,7 @@ class TestAutoReply:
                 auto_reply_after=0.05,
                 supervisor=supervisor,
                 supervisor_history=history,
+                supervisor_user_prompt="优先保证测试通过",
             ),
             2,
         )
@@ -329,14 +330,14 @@ class TestAutoReply:
         assert result["auto_replied"] is True
         assert result["auto_reply_source"] == "supervisor"
         assert session.auto_reply_source == "supervisor"
-        assert calls == [(session.summary, history)]
+        assert calls == [(session.summary, history, "优先保证测试通过")]
 
     async def test_falls_back_to_text_when_supervisor_returns_nothing(
         self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         speed_up(monkeypatch, session, interval=0.05, wait=5)
 
-        async def fake_supervisor(config, summary, history=None):
+        async def fake_supervisor(config, summary, history=None, user_prompt=""):
             return ""
 
         monkeypatch.setattr(
@@ -364,7 +365,7 @@ class TestAutoReply:
     ) -> None:
         speed_up(monkeypatch, session, interval=0.05, wait=5)
 
-        async def fake_supervisor(config, summary, history=None):
+        async def fake_supervisor(config, summary, history=None, user_prompt=""):
             # 监工还在想的时候用户本人先回了
             session.feedback_result = "我自己回的"
             session.feedback_completed.set()

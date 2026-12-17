@@ -725,6 +725,31 @@ def get_web_ui_manager() -> WebUIManager:
     return _web_ui_manager
 
 
+# 项目目录下放这个文件可以给监工配置这个项目专属的用户提示词（和监工系统提示词分开，互不覆盖）
+SUPERVISOR_USER_PROMPT_FILENAME = "gl-mcp-feedback.supervisor.md"
+
+
+def read_project_supervisor_prompt(project_directory: str, default: str = "") -> str:
+    """读取这个项目的监工用户提示词：项目目录下的 gl-mcp-feedback.supervisor.md 优先，否则用环境变量里的
+
+    Args:
+        project_directory: 当前项目目录
+        default: 项目没有配置文件时用的提示词（来自 MCP_SUPERVISOR_USER_PROMPT）
+
+    Returns:
+        用户提示词，空串表示没有
+    """
+    try:
+        path = Path(project_directory) / SUPERVISOR_USER_PROMPT_FILENAME
+        if path.is_file():
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+    except Exception as e:
+        debug_log(f"读取项目监工提示词失败: {e}")
+    return default
+
+
 def build_supervisor_history(
     room: Room, current_session: WebFeedbackSession
 ) -> list[dict[str, str]]:
@@ -822,6 +847,10 @@ async def launch_web_feedback_ui(
             auto_reply_text=manager.auto_reply_text,
             supervisor=manager.supervisor,
             supervisor_history=build_supervisor_history(room, session),
+            supervisor_user_prompt=read_project_supervisor_prompt(
+                project_directory,
+                manager.supervisor.user_prompt if manager.supervisor else "",
+            ),
         )
         debug_log("收到自动回复" if result.get("auto_replied") else "收到用户反馈")
         return result

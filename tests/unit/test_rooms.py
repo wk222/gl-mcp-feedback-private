@@ -748,7 +748,7 @@ class TestLaunchEndToEnd:
         manager.supervisor = SupervisorConfig(url="http://127.0.0.1:9/v1", model="m")
         seen: list[str] = []
 
-        async def fake_supervisor(config, summary, history=None):
+        async def fake_supervisor(config, summary, history=None, user_prompt=""):
             seen.append(summary)
             return "监工说继续"
 

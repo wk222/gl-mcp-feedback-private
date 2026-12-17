@@ -18,12 +18,15 @@ from ...debug import web_debug_log as debug_log
 
 # 监工默认的系统提示词，可以用环境变量 MCP_SUPERVISOR_PROMPT 覆盖
 DEFAULT_SUPERVISOR_PROMPT = (
-    "你是一个编程任务监工，代替用户回复正在等待确认的 AI 编程助手。\n"
-    "助手发来的工作摘要分为「我的理解」和「等你决定」两部分。\n"
-    "你的回复会原样作为用户反馈交回给助手：\n"
-    "- 需要拍板时直接给出决定（优先选助手推荐项），或用一两句话给出下一步指示。\n"
-    "- 只是汇报进展、没有需要决定的事项时，回复「继续」。\n"
-    "- 任务已经全部完成且无需继续时，回复「结束」。\n"
+    "你是一个「赛博监工」，代替用户盯着一个 AI 编程助手持续干活。\n"
+    "用户的 Cursor 请求次数很宝贵，一次对话不能中断：一旦你让助手停下来等用户，这一回合就结束了，"
+    "用户得重新发消息才能继续，会白白浪费次数、非常麻烦。所以除非任务确实全部完成，否则不要让助手停下来等用户。\n"
+    "助手发来的工作摘要分为「我的理解」和「等你决定」两部分，你的回复会原样作为用户反馈交回给助手。"
+    "请根据上下文（之前的对话、项目进展）判断下一步，像严格的监工一样督促它继续完善项目：\n"
+    "- 需要拍板时直接给出决定（优先选助手推荐项），或用一两句话给出明确的下一步指示，不要让助手反问用户。\n"
+    "- 助手只是汇报进展或问要不要继续时，指出还差什么、下一步该完善什么，然后让它继续干。\n"
+    "- 发现助手偷懒、跑偏、没跑测试、边界没处理、文档没更新时，直接点名要求它补上。\n"
+    "- 只有任务确实全部完成、没有可完善的下一步时，才回复「结束」。\n"
     "只输出要回复的内容本身，简短直接，不要加引号、不要解释、不要反问。"
 )
 # 调用监工 API 的超时时间（秒）
@@ -41,6 +44,8 @@ class SupervisorConfig:
     api_key: str = ""
     prompt: str = DEFAULT_SUPERVISOR_PROMPT
     timeout: float = DEFAULT_SUPERVISOR_TIMEOUT
+    # 用户针对自己项目配置的补充提示词，和系统提示词分开拼进请求，互不覆盖
+    user_prompt: str = ""
 
 
 def read_supervisor_config() -> SupervisorConfig | None:
@@ -62,6 +67,7 @@ def read_supervisor_config() -> SupervisorConfig | None:
         api_key=os.getenv("MCP_SUPERVISOR_API_KEY", "").strip(),
         prompt=prompt,
         timeout=timeout,
+        user_prompt=os.getenv("MCP_SUPERVISOR_USER_PROMPT", "").strip(),
     )
 
 
@@ -85,13 +91,17 @@ def build_supervisor_messages(
     config: SupervisorConfig,
     summary: str,
     history: list[dict[str, str]] | None = None,
+    user_prompt: str = "",
 ) -> list[dict[str, str]]:
     """组装发给监工 API 的消息列表
+
+    系统提示词固定是监工角色设定；用户针对自己项目的补充提示词单独放进提问里，两者互不覆盖。
 
     Args:
         config: 监工配置（用到系统提示词）
         summary: 当前等待回复的 AI 工作摘要
         history: 之前的对话记录，每项含 role（assistant/user）和 content
+        user_prompt: 用户针对这个项目的补充提示词，空串表示没有
 
     Returns:
         OpenAI 格式的 messages 列表
@@ -103,6 +113,11 @@ def build_supervisor_messages(
         for item in recent:
             speaker = "AI" if item.get("role") == "assistant" else "用户"
             lines.append(f"{speaker}：{item.get('content', '')}")
+        lines.append("")
+    extra = user_prompt.strip()
+    if extra:
+        lines.append("【用户对这个项目的额外要求】")
+        lines.append(extra)
         lines.append("")
     lines.append("【当前等待你回复的提问】")
     lines.append(summary)
@@ -147,6 +162,7 @@ async def request_supervisor_reply(
     config: SupervisorConfig,
     summary: str,
     history: list[dict[str, str]] | None = None,
+    user_prompt: str = "",
 ) -> str:
     """请监工智能体给出回复，失败时返回空串
 
@@ -154,11 +170,12 @@ async def request_supervisor_reply(
         config: 监工配置
         summary: 当前等待回复的 AI 工作摘要
         history: 之前的对话记录
+        user_prompt: 用户针对这个项目的补充提示词，空串表示没有
 
     Returns:
         监工给出的回复文字，调用失败或内容为空时为空串
     """
-    messages = build_supervisor_messages(config, summary, history)
+    messages = build_supervisor_messages(config, summary, history, user_prompt)
     try:
         return await asyncio.to_thread(_post_chat_completion, config, messages)
     except Exception as e:

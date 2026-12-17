@@ -9,7 +9,7 @@
 - **微信式对话流**：AI 的摘要（Markdown 渲染，宽表格支持横向滚动，代码块带复制按钮）靠左，用户回复靠右，历史消息可回看。
 - **固定的摘要结构**：每条摘要都分两节，「我的理解」写 AI 的理解、做了什么和要点，「等你决定」编号列出需要你决定的事，推荐项排第一，回一个词就能定。结构要求写在 `interactive_feedback` 的工具说明里，AI 每次对话都会读到。
 - **文字与图片回复**：图片可选文件或 `Ctrl/⌘+V` 粘贴，也可以直接把文件拖进输入框；拖入文件会尽量自动插入它的本地绝对路径（浏览器拿不到拖入文件的完整路径时，会按文件名到项目目录里找唯一匹配；也可以点「插入路径」在系统文件选择窗口里选原文件），`Ctrl/⌘+Enter` 发送。
-- **超时自动继续 / 智能体监工**：用户超过 5 分钟（`MCP_AUTO_REPLY_TIMEOUT`）没回复时，自动回复「继续」（`MCP_AUTO_REPLY_TEXT`）让 AI 接着推进，不再干等；配置了 `MCP_SUPERVISOR_API_URL` 和 `MCP_SUPERVISOR_MODEL` 后，改为把当前摘要和最近对话发给 OpenAI 兼容的智能体 API，由它代替用户回复（比如在「等你决定」里选一个方案），让 Cursor 持续干活。页面上这类回复标着「自动回复」或「智能体回复」，不算你本人回复，连续 2 小时都没有真实回复时仍会自动结束等待。
+- **超时自动继续 / 赛博监工**：用户超过 5 分钟（`MCP_AUTO_REPLY_TIMEOUT`）没回复时，自动回复「继续」（`MCP_AUTO_REPLY_TEXT`）让 AI 接着推进，不再干等；配置了 `MCP_SUPERVISOR_API_URL` 和 `MCP_SUPERVISOR_MODEL` 后，改为把当前摘要和最近对话发给 OpenAI 兼容的智能体 API，由内置「赛博监工」提示词的监工代替用户回复：它会盯着 AI 持续完善项目（拍板、指出还差什么、督促补测试和文档），并尽量不让对话中断以免浪费 Cursor 次数。还可以用 `MCP_SUPERVISOR_USER_PROMPT` 或在项目目录放 `gl-mcp-feedback.supervisor.md` 配一份项目专属的用户提示词，和监工系统提示词分开拼进请求、互不覆盖。页面上这类回复标着「自动回复」或「智能体回复」，不算你本人回复，连续 2 小时都没有真实回复时仍会自动结束等待。
 - **消息排队**：AI 干活期间用户也能继续发消息，最多排 3 条，排队中可以撤回或删除：撤回会把原文字和图片放回输入框，供重新编辑；删除会直接移除消息。装了 [Cursor 钩子](#cursor-钩子)，AI 调用完任意一次工具就能读到；没装，或 AI 先一步再次提问，则随下一次 `interactive_feedback` 一并带回，不会因为 AI 再次提问而丢失。
 - **多对话分开**：每个 Cursor 对话一个页面（`/c/<对话 ID>/`），回复和排队的消息不会串到别的对话；对话 ID 由 Cursor 钩子填入 `conversation_id`，没有钩子的调用共用一个页面。`/` 列出所有对话。
 - **新提问提醒**：新一轮提问到达时播放电话铃式提示音，可通过页面右上方「自定义声音」选择自己的音频、试听或恢复默认；自定义音频只保存在当前浏览器，刷新后保留，不上传服务器。页面在后台时再弹桌面通知；页面没在被看时，标签页图标会换成绿色的 NEW，开着好几个对话的页面也能一眼分出哪个有新消息，切回来自动消失。
@@ -68,10 +68,11 @@
 | `MCP_MAX_FEEDBACK_TIMEOUT` | 单次等待上限（秒），范围 `60-3300`，超出按边界取值，非数字按默认 | `600` |
 | `MCP_AUTO_REPLY_TIMEOUT` | 用户这么久（秒）没回复就自动回复并让 AI 接着干，`0` 表示关闭 | `300` |
 | `MCP_AUTO_REPLY_TEXT` | 超时未回复时自动发送的内容，空值按默认；配置了智能体监工但调用失败时也用它兜底 | `继续` |
-| `MCP_SUPERVISOR_API_URL` | 智能体监工的 OpenAI 兼容 API 地址（base URL 如 `https://api.deepseek.com/v1`，或完整的 `.../chat/completions` 地址）；和模型一起配置后才启用 | 无 |
-| `MCP_SUPERVISOR_MODEL` | 监工使用的模型名 | 无 |
+| `MCP_SUPERVISOR_API_URL` | 智能体监工的 OpenAI 兼容 API 地址（base URL 如 `https://llm.100812.xyz/v1`，或完整的 `.../chat/completions` 地址）；和模型一起配置后才启用 | 无 |
+| `MCP_SUPERVISOR_MODEL` | 监工使用的模型名，如 `qwen/qwen3.7-max`（QWEN3.7MAX）、`deepseek-v4-flash`（DS4） | 无 |
 | `MCP_SUPERVISOR_API_KEY` | 监工 API 的密钥，以 `Authorization: Bearer` 发送 | 无 |
-| `MCP_SUPERVISOR_PROMPT` | 监工的系统提示词，空值用内置提示词（让监工简短回复决定、进展则回「继续」、完成则回「结束」） | 内置 |
+| `MCP_SUPERVISOR_PROMPT` | 监工的系统提示词，空值用内置的「赛博监工」提示词（提醒次数不能中断，督促 AI 持续完善项目，拍板/推进/点名补漏，完成才回「结束」） | 内置 |
+| `MCP_SUPERVISOR_USER_PROMPT` | 用户给监工的补充提示词，按项目自定义；和系统提示词分开拼进请求，互不覆盖。项目目录下的 `gl-mcp-feedback.supervisor.md` 存在且非空时优先用它 | 无 |
 | `MCP_SUPERVISOR_TIMEOUT` | 调用监工 API 的超时时间（秒），最小 5 | `30` |
 | `MCP_MAX_NO_REPLY_TIMEOUT` | 连续没有回复的总时限（秒），到点后自动结束等待、关闭房间并让 AI 结束回合 | `7200` |
 
@@ -139,7 +140,7 @@ gl-mcp-feedback 交互规范：
 
 **对话进行到一半，页面显示「已断开」，并提示 MCP 服务已断开**：MCP 进程被重启了，多半是 Cursor 自己重启的（按日志观察，它每次启动后会把 MCP 重启一次，多数在几秒内，偶尔晚到几分钟；在设置里手动重载 MCP 也一样）。房间和记录都在进程内存里，刷新页面恢复不了；AI 下次提问时会在新进程里新开一个页面，旧页面上的记录还留着，直接关掉即可。
 
-**AI 在我没回复时自己接着干了**：默认超过 5 分钟（`MCP_AUTO_REPLY_TIMEOUT`）没回复，系统会自动发送「继续」（`MCP_AUTO_REPLY_TEXT`）；配置了 `MCP_SUPERVISOR_API_URL` 和 `MCP_SUPERVISOR_MODEL` 时由智能体监工根据摘要和最近对话代替你回复。页面上这类回复标着「自动回复」或「智能体回复」，不算你本人回复，连续 2 小时没有真实回复仍会自动结束等待。把 `MCP_AUTO_REPLY_TIMEOUT` 设为 `0` 可关闭自动回复和智能体监工，恢复成等满 `timeout` 后提示 AI 重新提问（页面显示「该轮对话已超时，未收到回复」）。如果两三分钟就报 `MCP error -32001: Request timed out`，说明进度通知没起作用：先确认 MCP 是最新版本并且重启过（`uvx` 用 `@latest`，从源码运行的在 Cursor 设置里把 gl-mcp-feedback 关掉再打开）。
+**AI 在我没回复时自己接着干了**：默认超过 5 分钟（`MCP_AUTO_REPLY_TIMEOUT`）没回复，系统会自动发送「继续」（`MCP_AUTO_REPLY_TEXT`）；配置了 `MCP_SUPERVISOR_API_URL` 和 `MCP_SUPERVISOR_MODEL` 时由「赛博监工」根据摘要和最近对话代替你回复。页面上这类回复标着「自动回复」或「智能体回复」，不算你本人回复，连续 2 小时没有真实回复仍会自动结束等待。想让它按你的项目要求来督促，在项目根目录放一个 `gl-mcp-feedback.supervisor.md`（或用 `MCP_SUPERVISOR_USER_PROMPT`），内容会作为「用户对这个项目的额外要求」和监工系统提示词一起发给模型。把 `MCP_AUTO_REPLY_TIMEOUT` 设为 `0` 可关闭自动回复和智能体监工，恢复成等满 `timeout` 后提示 AI 重新提问（页面显示「该轮对话已超时，未收到回复」）。如果两三分钟就报 `MCP error -32001: Request timed out`，说明进度通知没起作用：先确认 MCP 是最新版本并且重启过（`uvx` 用 `@latest`，从源码运行的在 Cursor 设置里把 gl-mcp-feedback 关掉再打开）。
 
 **排队的消息要等 AI 下次提问才送达**：钩子没生效。重新执行 `uvx gl-mcp-feedback@latest hooks install`，它会试跑脚本，哪里不通会直接告诉你；也可以确认 `~/.cursor/hooks.json` 里登记了 `post`，以及 Cursor 的 PATH 里有 `uv`。
 

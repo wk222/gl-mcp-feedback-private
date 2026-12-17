@@ -437,6 +437,7 @@ class WebFeedbackSession:
         auto_reply_text: str = "继续",
         supervisor: SupervisorConfig | None = None,
         supervisor_history: list[dict[str, str]] | None = None,
+        supervisor_user_prompt: str = "",
     ) -> dict[str, Any]:
         """
         等待用户反馈，包含图片，支援超时自动清理
@@ -455,6 +456,7 @@ class WebFeedbackSession:
             auto_reply_text: 没配置监工或监工调用失败时的自动回复内容
             supervisor: 智能体监工配置，None 表示不启用
             supervisor_history: 给监工参考的之前的对话记录，每项含 role 和 content
+            supervisor_user_prompt: 用户针对这个项目的补充提示词，和监工系统提示词分开拼进请求
 
         Returns:
             dict: 反馈结果，``auto_replied`` 为 True 表示这次是超时自动回复的
@@ -491,7 +493,10 @@ class WebFeedbackSession:
                 now = time.monotonic()
                 if auto_deadline is not None and now >= auto_deadline:
                     reply_text, source = await self._resolve_auto_reply(
-                        auto_reply_text, supervisor, supervisor_history
+                        auto_reply_text,
+                        supervisor,
+                        supervisor_history,
+                        supervisor_user_prompt,
                     )
                     if self.feedback_completed.is_set():
                         # 监工想回复期间用户本人先回了，以用户的回复为准
@@ -545,6 +550,7 @@ class WebFeedbackSession:
         text: str,
         supervisor: SupervisorConfig | None,
         history: list[dict[str, str]] | None,
+        user_prompt: str = "",
     ) -> tuple[str, str]:
         """决定自动回复的内容和来源：配置了智能体监工就让它来回复，否则用固定内容
 
@@ -552,12 +558,15 @@ class WebFeedbackSession:
             text: 固定自动回复内容
             supervisor: 智能体监工配置
             history: 给监工参考的之前的对话记录
+            user_prompt: 用户针对这个项目的补充提示词
 
         Returns:
             (回复内容, 来源)，来源是 ``supervisor`` 或 ``text``
         """
         if supervisor is not None:
-            reply = await request_supervisor_reply(supervisor, self.summary, history)
+            reply = await request_supervisor_reply(
+                supervisor, self.summary, history, user_prompt
+            )
             if reply:
                 debug_log(f"会话 {self.session_id} 由智能体监工回复: {reply}")
                 return reply, "supervisor"
