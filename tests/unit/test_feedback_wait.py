@@ -372,6 +372,32 @@ class TestAutoReply:
         assert result["interactive_feedback"] == "继续"
         assert result["auto_reply_source"] == "text"
 
+    async def test_supervisor_can_be_a_callable_resolved_at_auto_reply_time(
+        self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        speed_up(monkeypatch, session, interval=0.05, wait=5)
+
+        async def fake_supervisor(
+            config, summary, history=None, user_prompt="", project_context=""
+        ):
+            return "监工回复"
+
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.models.feedback_session.request_supervisor_reply",
+            fake_supervisor,
+        )
+        supervisor = SupervisorConfig(url="http://127.0.0.1:9/v1", model="m")
+
+        result = await asyncio.wait_for(
+            session.wait_for_feedback(
+                600, auto_reply_after=0.05, supervisor=lambda: supervisor
+            ),
+            2,
+        )
+
+        assert result["interactive_feedback"] == "监工回复"
+        assert result["auto_reply_source"] == "supervisor"
+
     async def test_user_reply_during_supervisor_call_wins(
         self, session: WebFeedbackSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:

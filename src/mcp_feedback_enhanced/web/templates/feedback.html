@@ -193,12 +193,20 @@
                 <span id="conversationBadge" class="hidden font-mono text-xs text-slate-400 bg-surface-overlay px-2 py-0.5 rounded"></span>
             </div>
         </div>
-        <div id="connStatus" class="flex items-center gap-1.5 text-xs font-medium text-amber-400">
-            <div id="connDot" class="relative w-[7px] h-[7px]">
-                <div id="connDotInner" class="absolute inset-0 rounded-full bg-amber-400"></div>
-                <div id="connDotPulse" class="absolute -inset-[3px] rounded-full bg-amber-400 opacity-30 animate-[breathe_2.5s_ease-in-out_infinite]"></div>
+        <div class="flex items-center gap-3">
+            <button id="supervisorToggle" type="button" hidden aria-pressed="true"
+                    title="开关赛博监工，关闭后超时只自动回复「继续」，方便你人工介入"
+                    class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-white/[0.08] bg-surface-overlay text-slate-400 hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 transition">
+                <span id="supervisorDot" class="w-1.5 h-1.5 rounded-full bg-slate-500"></span>
+                <span id="supervisorText">监工 关</span>
+            </button>
+            <div id="connStatus" class="flex items-center gap-1.5 text-xs font-medium text-amber-400">
+                <div id="connDot" class="relative w-[7px] h-[7px]">
+                    <div id="connDotInner" class="absolute inset-0 rounded-full bg-amber-400"></div>
+                    <div id="connDotPulse" class="absolute -inset-[3px] rounded-full bg-amber-400 opacity-30 animate-[breathe_2.5s_ease-in-out_infinite]"></div>
+                </div>
+                <span id="connText">连接中...</span>
             </div>
-            <span id="connText">连接中...</span>
         </div>
     </header>
 
@@ -984,7 +992,9 @@
         let queued = [];
         let queueLimit = 3;
         // 用户多久没回复会自动回复什么、是否接了智能体监工（由 /api/all-sessions 提供）
-        let autoReply = { seconds: 0, text: '继续', supervisor: false };
+        let autoReply = { seconds: 0, text: '继续', supervisor: false, model: '' };
+        // 是否配置了赛博监工（配置了才显示右上角的开关按钮）
+        let supervisorConfigured = false;
         let historyLoaded = false;
         let loadSeq = 0;
         let scrollSeq = 0;
@@ -1522,8 +1532,11 @@
                 autoReply = {
                     seconds: Number(data.auto_reply_seconds) || 0,
                     text: data.auto_reply_text || '继续',
-                    supervisor: Boolean(data.supervisor_enabled)
+                    supervisor: Boolean(data.supervisor_enabled),
+                    model: data.supervisor_model || ''
                 };
+                supervisorConfigured = Boolean(data.supervisor_configured);
+                renderSupervisorToggle();
                 historyLoaded = true;
                 // 「队列已满」的提示只在队列确实还是满的时候保留，撤回、删除、被取走之后不该再提示
                 if (composerNotice === queueFullText() && !isQueueFull()) clearComposerNotice();
@@ -1532,6 +1545,67 @@
                 console.warn('loadHistory failed', err);
                 if (seq === loadSeq && rounds.length === 0) renderChatError();
             }
+        };
+
+        // --- 赛博监工开关 ---
+        // 按当前状态刷新右上角的开关按钮：配置了监工才显示，开着是绿色「监工 开」，关着是灰色「监工 关」
+        const renderSupervisorToggle = () => {
+            const btn = document.getElementById('supervisorToggle');
+            const text = document.getElementById('supervisorText');
+            const dot = document.getElementById('supervisorDot');
+            if (!btn || !text || !dot) return;
+            if (!supervisorConfigured) {
+                btn.hidden = true;
+                return;
+            }
+            btn.hidden = false;
+            const on = autoReply.supervisor;
+            btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+            const modelTip = autoReply.model ? '（模型：' + autoReply.model + '）' : '';
+            btn.title = (on
+                ? '赛博监工已开启，点击关闭后超时只自动回复「' + autoReply.text + '」，方便你人工介入'
+                : '赛博监工已关闭，点击重新开启') + modelTip;
+            text.textContent = on ? '监工 开' : '监工 关';
+            dot.className = 'w-1.5 h-1.5 rounded-full ' + (on ? 'bg-emerald-400' : 'bg-slate-500');
+            btn.classList.toggle('border-emerald-500/30', on);
+            btn.classList.toggle('bg-emerald-500/10', on);
+            btn.classList.toggle('text-emerald-300', on);
+            btn.classList.toggle('border-white/[0.08]', !on);
+            btn.classList.toggle('bg-surface-overlay', !on);
+            btn.classList.toggle('text-slate-400', !on);
+        };
+
+        const setupSupervisorToggle = () => {
+            const btn = document.getElementById('supervisorToggle');
+            if (!btn) return;
+            btn.addEventListener('click', async () => {
+                const next = !autoReply.supervisor;
+                btn.disabled = true;
+                try {
+                    const response = await fetch(ROOM_BASE + '/api/supervisor/toggle', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: next })
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        setComposerNotice(data.message || '切换赛博监工失败');
+                        return;
+                    }
+                    autoReply.supervisor = Boolean(data.enabled);
+                    autoReply.model = data.model || autoReply.model;
+                    supervisorConfigured = Boolean(data.configured);
+                    renderSupervisorToggle();
+                    applyComposerState();
+                    setComposerNotice(autoReply.supervisor
+                        ? '赛博监工已开启'
+                        : '赛博监工已关闭，超时只自动回复「' + autoReply.text + '」，方便你人工介入');
+                } catch (err) {
+                    setComposerNotice('切换赛博监工失败');
+                } finally {
+                    btn.disabled = false;
+                }
+            });
         };
 
         const autoGrowTextarea = (textarea) => {
@@ -1871,6 +1945,9 @@
 
             // 载入当前浏览器的提示音设置
             setupAlertSoundSettings();
+
+            // 赛博监工开关
+            setupSupervisorToggle();
 
             // Connect WebSocket
             connectWebSocket();

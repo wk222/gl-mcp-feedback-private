@@ -435,7 +435,9 @@ class WebFeedbackSession:
         *,
         auto_reply_after: float | None = None,
         auto_reply_text: str = "继续",
-        supervisor: SupervisorConfig | None = None,
+        supervisor: SupervisorConfig
+        | Callable[[], SupervisorConfig | None]
+        | None = None,
         supervisor_history: list[dict[str, str]] | None = None,
         supervisor_user_prompt: str = "",
         supervisor_project_context: str = "",
@@ -455,7 +457,8 @@ class WebFeedbackSession:
             on_heartbeat: 心跳回调，参数是已等待的秒数和总共要等的秒数；出错只记日志，不影响等待
             auto_reply_after: 用户这么久（秒）没回复就自动回复并返回；None、不大于 0 或不小于实际等待时间时不自动回复
             auto_reply_text: 没配置监工或监工调用失败时的自动回复内容
-            supervisor: 智能体监工配置，None 表示不启用
+            supervisor: 智能体监工配置，None 表示不启用；也可以传一个函数，到自动回复那一刻再取配置
+                （页面随时开关监工后对正在等待的这次也生效）
             supervisor_history: 给监工参考的之前的对话记录，每项含 role 和 content
             supervisor_user_prompt: 用户针对这个项目的补充提示词，和监工系统提示词分开拼进请求
             supervisor_project_context: 项目概况文字（目录、文件、待办、README 摘要），帮监工洞察项目还差什么
@@ -551,7 +554,7 @@ class WebFeedbackSession:
     async def _resolve_auto_reply(
         self,
         text: str,
-        supervisor: SupervisorConfig | None,
+        supervisor: SupervisorConfig | Callable[[], SupervisorConfig | None] | None,
         history: list[dict[str, str]] | None,
         user_prompt: str = "",
         project_context: str = "",
@@ -560,7 +563,7 @@ class WebFeedbackSession:
 
         Args:
             text: 固定自动回复内容
-            supervisor: 智能体监工配置
+            supervisor: 智能体监工配置，或到这一刻才返回配置的函数（方便随时开关监工）
             history: 给监工参考的之前的对话记录
             user_prompt: 用户针对这个项目的补充提示词
             project_context: 项目概况文字
@@ -568,6 +571,8 @@ class WebFeedbackSession:
         Returns:
             (回复内容, 来源)，来源是 ``supervisor`` 或 ``text``
         """
+        if callable(supervisor):
+            supervisor = supervisor()
         if supervisor is not None:
             reply = await request_supervisor_reply(
                 supervisor, self.summary, history, user_prompt, project_context

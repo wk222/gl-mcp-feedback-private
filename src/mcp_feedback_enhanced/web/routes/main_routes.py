@@ -117,6 +117,14 @@ def setup_routes(manager: "WebUIManager"):
             },
         )
 
+    def supervisor_state() -> dict:
+        """赛博监工的配置与开关状态"""
+        return {
+            "configured": manager.supervisor is not None,
+            "enabled": manager.supervisor_active,
+            "model": manager.supervisor.model if manager.supervisor else "",
+        }
+
     @manager.app.get("/", response_class=HTMLResponse)
     async def index(request: Request):
         """房间列表页：每个对话一个入口，没有房间时显示等待提示"""
@@ -279,7 +287,11 @@ def setup_routes(manager: "WebUIManager"):
                     "queue_limit": room.message_queue.max_pending,
                     "auto_reply_seconds": manager.auto_reply_seconds,
                     "auto_reply_text": manager.auto_reply_text,
-                    "supervisor_enabled": manager.supervisor is not None,
+                    "supervisor_configured": manager.supervisor is not None,
+                    "supervisor_enabled": manager.supervisor_active,
+                    "supervisor_model": (
+                        manager.supervisor.model if manager.supervisor else ""
+                    ),
                 }
             )
 
@@ -426,6 +438,42 @@ def setup_routes(manager: "WebUIManager"):
                 "messageCode": get_msg_code("QUEUE_MESSAGE_DELETED"),
             }
         )
+
+    @router.get("/api/supervisor")
+    async def get_supervisor(room_id: str):
+        """查询赛博监工的配置与开关状态"""
+        room = manager.get_room(room_id)
+        if room is None:
+            return room_not_found()
+        return JSONResponse(content=supervisor_state())
+
+    @router.post("/api/supervisor/toggle")
+    async def toggle_supervisor(room_id: str, request: Request):
+        """随时开关赛博监工，方便用户人工介入
+
+        请求体 ``{"enabled": true/false}``。关掉后超时只自动回复固定内容（默认「继续」），
+        并且对正在等待回复的那次调用立即生效；没配置监工时不能开启。
+        """
+        room = manager.get_room(room_id)
+        if room is None:
+            return room_not_found()
+        if manager.supervisor is None:
+            return JSONResponse(
+                status_code=409,
+                content={"status": "error", "message": "未配置赛博监工，无法切换"},
+            )
+        try:
+            data = await request.json()
+        except ValueError:
+            data = {}
+        enabled = data.get("enabled") if isinstance(data, dict) else None
+        if not isinstance(enabled, bool):
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": "enabled 需要是布尔值"},
+            )
+        manager.supervisor_enabled = enabled
+        return JSONResponse(content=supervisor_state())
 
     @router.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket, room_id: str):

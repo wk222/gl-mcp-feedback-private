@@ -465,13 +465,65 @@ class TestRoomRoutes:
 
     @pytest.mark.parametrize(
         "path",
-        ["api/session-status", "api/current-session", "api/all-sessions"],
+        [
+            "api/session-status",
+            "api/current-session",
+            "api/all-sessions",
+            "api/supervisor",
+        ],
     )
     def test_unknown_room_api_is_404(self, client: TestClient, path: str):
         response = client.get(f"/c/not-created/{path}")
 
         assert response.status_code == 404
         assert response.json()["messageCode"] == "room.notFound"
+
+    def test_supervisor_toggle_api(
+        self, client: TestClient, web_ui_manager: WebUIManager
+    ):
+        # 没配置监工：查询显示未配置，切换返回 409
+        state = client.get(f"/c/{CONVERSATION_A}/api/supervisor").json()
+        assert state == {"configured": False, "enabled": False, "model": ""}
+        response = client.post(
+            f"/c/{CONVERSATION_A}/api/supervisor/toggle", json={"enabled": True}
+        )
+        assert response.status_code == 409
+
+        # 配置了监工：默认开启，可以随时关掉再打开
+        web_ui_manager.supervisor = SupervisorConfig(url="http://x", model="fake-model")
+        state = client.get(f"/c/{CONVERSATION_A}/api/supervisor").json()
+        assert state == {"configured": True, "enabled": True, "model": "fake-model"}
+
+        response = client.post(
+            f"/c/{CONVERSATION_A}/api/supervisor/toggle", json={"enabled": False}
+        )
+        assert response.status_code == 200
+        assert response.json() == {
+            "configured": True,
+            "enabled": False,
+            "model": "fake-model",
+        }
+        data = client.get(f"/c/{CONVERSATION_A}/api/all-sessions").json()
+        assert data["supervisor_configured"] is True
+        assert data["supervisor_enabled"] is False
+        assert data["supervisor_model"] == "fake-model"
+
+        # 参数不对返回 400
+        bad = client.post(
+            f"/c/{CONVERSATION_A}/api/supervisor/toggle", json={"enabled": "yes"}
+        )
+        assert bad.status_code == 400
+
+        response = client.post(
+            f"/c/{CONVERSATION_A}/api/supervisor/toggle", json={"enabled": True}
+        )
+        assert response.json()["enabled"] is True
+
+    def test_room_page_has_supervisor_toggle(self, client: TestClient):
+        page = client.get(f"/c/{CONVERSATION_A}/")
+
+        assert 'id="supervisorToggle"' in page.text
+        assert "api/supervisor/toggle" in page.text
 
     @pytest.mark.parametrize("recall", [True, False])
     def test_queue_endpoints_only_touch_their_own_room(
@@ -774,6 +826,44 @@ class TestLaunchEndToEnd:
         assert room is not None
         assert room.current_session is not None
         assert room.current_session.auto_reply_source == "supervisor"
+
+    async def test_turning_supervisor_off_mid_wait_falls_back_to_text(
+        self,
+        live_manager: tuple[WebUIManager, list[str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        manager, opened_urls = live_manager
+        manager.auto_reply_seconds = 0.5
+        manager.auto_reply_text = "继续"
+        manager.supervisor = SupervisorConfig(url="http://127.0.0.1:9/v1", model="m")
+        called: list[str] = []
+
+        async def fake_supervisor(
+            config, summary, history=None, user_prompt="", project_context=""
+        ):
+            called.append(summary)
+            return "监工回复"
+
+        monkeypatch.setattr(
+            "mcp_feedback_enhanced.web.models.feedback_session.request_supervisor_reply",
+            fake_supervisor,
+        )
+
+        task = asyncio.create_task(
+            launch_web_feedback_ui(
+                "/tmp/project-a", "汇报进展", 30, conversation_id=CONVERSATION_A
+            )
+        )
+        await wait_until(lambda: len(opened_urls) == 1)
+        # 用户中途关掉赛博监工，人工介入
+        manager.supervisor_enabled = False
+
+        result = await asyncio.wait_for(task, 10)
+
+        assert result["auto_replied"] is True
+        assert result["auto_reply_source"] == "text"
+        assert result["interactive_feedback"] == "继续"
+        assert called == []
 
     async def test_cancelled_wait_resets_the_unanswered_clock(
         self, live_manager: tuple[WebUIManager, list[str]]

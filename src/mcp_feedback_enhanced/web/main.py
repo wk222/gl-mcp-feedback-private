@@ -154,6 +154,8 @@ class WebUIManager:
         self.auto_reply_text = read_auto_reply_text()
         # 智能体监工配置：用户超时未回复时由它代替用户回复，没配置时为 None
         self.supervisor = read_supervisor_config()
+        # 赛博监工的运行时开关，用户可以在页面随时开关，方便人工介入；只在配置了监工时有效
+        self.supervisor_enabled = True
         self.app = FastAPI(title="gl-mcp-feedback", lifespan=self._lifespan)
 
         # 对话房间：键是房间标识（对话标识，没有对话标识的调用共用 default）。
@@ -175,6 +177,11 @@ class WebUIManager:
 
         debug_log(f"WebUIManager 基本初始化完成，将在 {self.host}:{self.port} 启动")
         debug_log("反馈模式: web")
+
+    @property
+    def supervisor_active(self) -> bool:
+        """赛博监工是否正在生效：配置了监工并且用户没有把它关掉"""
+        return self.supervisor is not None and self.supervisor_enabled
 
     def _init_basic_components(self):
         """初始化基本组件：静态文件、模板、路由"""
@@ -931,7 +938,10 @@ async def launch_web_feedback_ui(
             on_heartbeat=on_heartbeat,
             auto_reply_after=manager.auto_reply_seconds or None,
             auto_reply_text=manager.auto_reply_text,
-            supervisor=manager.supervisor,
+            # 传函数而不是配置：用户中途在页面关掉监工，正在等待的这次也立即按关闭处理
+            supervisor=lambda: manager.supervisor
+            if manager.supervisor_active
+            else None,
             supervisor_history=build_supervisor_history(room, session),
             supervisor_user_prompt=read_project_supervisor_prompt(
                 project_directory,
