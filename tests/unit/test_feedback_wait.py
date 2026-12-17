@@ -17,7 +17,10 @@ from fastmcp import Client
 from mcp.types import ContentBlock, TextContent
 
 from mcp_feedback_enhanced import server
-from mcp_feedback_enhanced.utils.error_handler import FeedbackTimeoutError
+from mcp_feedback_enhanced.utils.error_handler import (
+    FeedbackLimitReachedError,
+    FeedbackTimeoutError,
+)
 from mcp_feedback_enhanced.web.models import (
     HeartbeatCallback,
     SessionStatus,
@@ -300,6 +303,28 @@ class TestToolHeartbeat:
         assert "595 秒内没有回复" in text
         assert "再次调用 interactive_feedback" in text
         assert f"timeout 照旧传 {server.MAX_FEEDBACK_TIMEOUT_SECONDS}" in text
+
+    async def test_no_reply_limit_tells_the_ai_to_end_the_turn(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            server,
+            "launch_web_feedback_ui",
+            FakeLaunch(error=FeedbackLimitReachedError(595, 7200)),
+        )
+
+        async with Client(server.mcp) as client:
+            result = await client.call_tool(
+                "interactive_feedback", {"summary": "测试"}, raise_on_error=False
+            )
+
+        text = first_text(result.content)
+        assert not result.is_error
+        assert text.startswith("[interactive_feedback ENDED]")
+        assert "连续 2 小时 没有回复" in text
+        assert "不要再调用 interactive_feedback" in text
+        assert "结束这一回合" in text
+        assert "TIMEOUT" not in text
 
     async def test_other_timeouts_are_not_mistaken_for_the_user_not_replying(
         self, monkeypatch: pytest.MonkeyPatch

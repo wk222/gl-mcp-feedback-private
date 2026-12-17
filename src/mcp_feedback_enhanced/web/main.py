@@ -8,6 +8,7 @@ Web UI 主要管理类
 
 import asyncio
 import contextlib
+import math
 import os
 import threading
 import time
@@ -21,7 +22,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ..debug import web_debug_log as debug_log
-from ..utils.error_handler import ErrorHandler, ErrorType
+from ..utils.error_handler import (
+    ErrorHandler,
+    ErrorType,
+    FeedbackLimitReachedError,
+    FeedbackTimeoutError,
+)
 from ..utils.memory_monitor import get_memory_monitor
 from .models import (
     DEFAULT_ROOM_ID,
@@ -35,6 +41,20 @@ from .routes import setup_routes
 from .utils import get_browser_opener
 from .utils.compression_config import get_compression_manager
 from .utils.port_manager import PortManager
+
+
+# 用户连续没有回复这么久（秒）就结束等待，不再让 AI 反复重试
+DEFAULT_MAX_NO_REPLY_SECONDS = 2 * 60 * 60
+
+
+def read_max_no_reply_seconds() -> int:
+    """连续没有回复的总时限（秒），由环境变量 MCP_MAX_NO_REPLY_TIMEOUT 调整"""
+    try:
+        return max(
+            60, int(os.getenv("MCP_MAX_NO_REPLY_TIMEOUT", DEFAULT_MAX_NO_REPLY_SECONDS))
+        )
+    except ValueError:
+        return DEFAULT_MAX_NO_REPLY_SECONDS
 
 
 class WebUIManager:
@@ -110,6 +130,7 @@ class WebUIManager:
             self.port = PortManager.find_free_port_enhanced(
                 preferred_port=preferred_port, auto_cleanup=auto_cleanup, host=self.host
             )
+        self.max_no_reply_seconds = read_max_no_reply_seconds()
         self.app = FastAPI(title="gl-mcp-feedback", lifespan=self._lifespan)
 
         # 对话房间：键是房间标识（对话标识，没有对话标识的调用共用 default）。
@@ -352,6 +373,20 @@ class WebUIManager:
             if self.rooms.get(room.room_id) is not room:
                 return False
             return room.end_turn(status)
+
+    def end_room_without_reply(self, room: Room) -> bool:
+        """连续没有回复达到总时限时结束房间：页面收到「对话已结束」并断开
+
+        Args:
+            room: 达到上限的房间。
+
+        Returns:
+            True 表示记下了结束标记，False 表示房间已不在房间表里。
+        """
+        with self._rooms_lock:
+            if self.rooms.get(room.room_id) is not room:
+                return False
+            return room.end_for_no_reply()
 
     async def sweep_rooms(self, now: float | None = None) -> int:
         """销毁到期的房间：页面收到「对话已结束」并断开，会话和钩子文件释放。
@@ -705,6 +740,14 @@ async def launch_web_feedback_ui(
         debug_log("已取走用户排队的消息，直接返回")
         return queued_result
 
+    # 连续没有回复达到总时限：不再等待、不打开浏览器，直接结束这个对话的等待
+    limit = manager.max_no_reply_seconds
+    remaining = limit - room.unanswered_seconds()
+    if remaining <= 0:
+        debug_log(f"连续 {limit:g} 秒没有回复，结束这次等待")
+        manager.end_room_without_reply(room)
+        raise FeedbackLimitReachedError(0, limit)
+
     # 启动服务器（如果尚未启动）
     if manager.server_thread is None or not manager.server_thread.is_alive():
         manager.start_server()
@@ -720,14 +763,27 @@ async def launch_web_feedback_ui(
     if has_active_tabs:
         debug_log("检测到活跃标签页，会话更新通知已发送")
 
+    # 剩余的总时限比这次调用的时限短时，只等到总时限用完，到点直接结束等待
+    reached_limit_on_timeout = remaining <= timeout
+    wait_timeout = max(1, math.ceil(remaining)) if reached_limit_on_timeout else timeout
+
     try:
         # 等待用户反馈，传递 timeout 参数
-        result = await session.wait_for_feedback(timeout, on_heartbeat=on_heartbeat)
+        result = await session.wait_for_feedback(
+            wait_timeout, on_heartbeat=on_heartbeat
+        )
         debug_log("收到用户反馈")
         return result
-    except TimeoutError:
+    except FeedbackTimeoutError as e:
+        if reached_limit_on_timeout:
+            debug_log(f"连续 {limit:g} 秒没有回复，结束等待")
+            manager.end_room_without_reply(room)
+            raise FeedbackLimitReachedError(e.waited_seconds, limit) from None
         debug_log("会话超时")
         # 资源已在 wait_for_feedback 中清理，这里只需要记录和重新抛出
+        raise
+    except TimeoutError:
+        debug_log("会话超时")
         raise
     except Exception as e:
         debug_log(f"会话发生错误: {e}")

@@ -57,6 +57,19 @@ class FeedbackTimeoutError(TimeoutError):
         self.waited_seconds = waited_seconds
 
 
+class FeedbackLimitReachedError(FeedbackTimeoutError):
+    """用户连续没有回复的时间达到了总上限，这一次等待应当结束。
+
+    Args:
+        waited_seconds: 本次调用实际等待的秒数。
+        total_seconds: 连续没有回复的总时限（秒）。
+    """
+
+    def __init__(self, waited_seconds: float, total_seconds: float) -> None:
+        super().__init__(waited_seconds)
+        self.total_seconds = total_seconds
+
+
 class ErrorHandler:
     """统一错误处理器"""
 

@@ -24,13 +24,16 @@ from starlette.testclient import WebSocketTestSession
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 
+from mcp_feedback_enhanced.utils.error_handler import FeedbackLimitReachedError
 from mcp_feedback_enhanced.web.main import WebUIManager, launch_web_feedback_ui
 from mcp_feedback_enhanced.web.models import (
     DEFAULT_ROOM_ID,
     Room,
     SessionStatus,
     TurnStatus,
+    WebFeedbackSession,
 )
+from mcp_feedback_enhanced.web.routes.main_routes import resolve_project_files
 from tests.helpers import wait_until
 
 
@@ -144,6 +147,34 @@ class TestRoom:
         assert len(room.sessions) == Room.MAX_SESSIONS
         assert room.current_session is sessions[-1]
         assert sessions[-1].session_id in room.sessions
+
+    def test_unanswered_time_starts_with_session_and_resets_on_reply(self):
+        room = Room(CONVERSATION_A)
+        assert room.unanswered_seconds() == 0
+
+        first = room.create_session("/tmp/project", "第一问")
+        assert room.unanswered_since == first.created_at
+        assert room.unanswered_seconds(now=first.created_at + 10) == 10
+
+        room.create_session("/tmp/project", "第二问")
+        assert room.unanswered_since == first.created_at, "连续追问不重新计时"
+
+        room.mark_user_replied()
+        assert room.unanswered_since is None
+        second = room.create_session("/tmp/project", "第三问")
+        assert room.unanswered_since == second.created_at
+
+    def test_end_for_no_reply_ends_the_wait_and_the_room(self):
+        room = Room(CONVERSATION_A)
+        session = room.create_session("/tmp/project", "摘要")
+
+        assert room.end_for_no_reply() is True
+
+        assert not session.is_awaiting_feedback()
+        assert session.status == SessionStatus.COMPLETED
+        assert session.feedback_completed.is_set()
+        assert room.ended_at is not None
+        assert room.ended_status == TurnStatus.COMPLETED
 
     def test_page_title(self):
         room = Room(CONVERSATION_A)
@@ -608,6 +639,31 @@ class TestLaunchEndToEnd:
             await page_a.send(json.dumps(reply_message("给 A 的回复")))
             result_a = await asyncio.wait_for(call_a, 10)
         assert result_a["interactive_feedback"] == "给 A 的回复"
+
+    async def test_no_reply_limit_ends_the_room_and_the_wait(
+        self,
+        live_manager: tuple[WebUIManager, list[str]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        manager, _ = live_manager
+        # 总时限比本次调用的 timeout 短：这次等待到总时限就结束
+        manager.max_no_reply_seconds = 20
+        monkeypatch.setattr(
+            WebFeedbackSession, "effective_wait_seconds", staticmethod(lambda _: 0.05)
+        )
+
+        with pytest.raises(FeedbackLimitReachedError) as raised:
+            await launch_web_feedback_ui(
+                "/tmp/project-a", "没人回复的提问", 30, conversation_id=CONVERSATION_A
+            )
+
+        assert raised.value.total_seconds == 20
+        room = manager.get_room(CONVERSATION_A)
+        assert room is not None
+        assert room.is_ended
+        assert room.ended_status == TurnStatus.COMPLETED
+        assert room.current_session is not None
+        assert not room.current_session.is_awaiting_feedback()
 
     async def test_queued_messages_go_to_their_own_conversation(
         self, live_manager: tuple[WebUIManager, list[str]]
@@ -1074,3 +1130,31 @@ class TestTurnEndedRoute:
 
         assert response.status_code == 404
         assert response.json()["messageCode"] == "room.notFound"
+
+
+class TestResolveProjectFiles:
+    """拖入文件时按文件名在项目目录里找回完整路径"""
+
+    def test_only_unique_matches_are_resolved(self, tmp_path: Path):
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "unique.py").write_text("", encoding="utf-8")
+        (tmp_path / "a").mkdir()
+        (tmp_path / "a" / "dup.ts").write_text("", encoding="utf-8")
+        (tmp_path / "b").mkdir()
+        (tmp_path / "b" / "dup.ts").write_text("", encoding="utf-8")
+
+        result = resolve_project_files(
+            str(tmp_path), ["unique.py", "dup.ts", "missing.py"]
+        )
+
+        assert result["paths"] == {"unique.py": str(tmp_path / "src" / "unique.py")}
+        assert result["ambiguous"] == ["dup.ts"]
+
+    def test_skipped_directories_are_not_searched(self, tmp_path: Path):
+        hidden = tmp_path / "node_modules"
+        hidden.mkdir()
+        (hidden / "index.js").write_text("", encoding="utf-8")
+
+        result = resolve_project_files(str(tmp_path), ["index.js"])
+
+        assert result["paths"] == {}

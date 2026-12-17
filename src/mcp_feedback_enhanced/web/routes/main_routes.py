@@ -9,10 +9,13 @@
 - ``/c/{room_id}/`` 是一个对话的页面，页面用到的接口和 WebSocket 都在这个前缀下
 """
 
+import asyncio
 import base64
 import json
 import mimetypes
-from typing import TYPE_CHECKING
+import os
+import time
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -25,6 +28,81 @@ from ..models import MessageNotPendingError, Room, WebFeedbackSession
 
 if TYPE_CHECKING:
     from ..main import WebUIManager
+
+
+# 按文件名在专案目录里找文件时跳过的目录
+SKIPPED_SEARCH_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "env",
+        "node_modules",
+        "__pycache__",
+        "dist",
+        "build",
+        "target",
+        ".next",
+        ".nuxt",
+        ".cache",
+        "vendor",
+    }
+)
+# 按文件名找文件的时间上限（秒）
+RESOLVE_FILES_TIMEOUT_SECONDS = 2.0
+# 每个文件名最多记下这么多处匹配
+MAX_FILE_MATCHES = 5
+
+
+def resolve_project_files(project_directory: str, names: list[str]) -> dict[str, Any]:
+    """在专案目录里按文件名查找拖入的文件，只把唯一匹配的当作已解析
+
+    Returns:
+        ``{"paths": {文件名: 唯一的绝对路径}, "ambiguous": [匹配到多个的文件名]}``
+    """
+    wanted: dict[str, str] = {}
+    for name in names:
+        if isinstance(name, str) and name:
+            wanted.setdefault(name.lower(), name)
+    matches: dict[str, list[str]] = {name: [] for name in wanted.values()}
+    if wanted and project_directory and os.path.isdir(project_directory):
+        deadline = time.monotonic() + RESOLVE_FILES_TIMEOUT_SECONDS
+        root = os.path.abspath(project_directory)
+        for current, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d.lower() not in SKIPPED_SEARCH_DIRS]
+            for filename in files:
+                name = wanted.get(filename.lower())
+                if name is not None and len(matches[name]) < MAX_FILE_MATCHES:
+                    matches[name].append(os.path.join(current, filename))
+            if time.monotonic() > deadline:
+                break
+    paths = {name: found[0] for name, found in matches.items() if len(found) == 1}
+    ambiguous = [name for name, found in matches.items() if len(found) > 1]
+    return {"paths": paths, "ambiguous": ambiguous}
+
+
+def pick_local_files() -> tuple[list[str], str]:
+    """打开本机的文件选择窗口，返回选中的绝对路径和错误说明"""
+    try:
+        import tkinter as tk  # noqa: PLC0415
+        from tkinter import filedialog  # noqa: PLC0415
+    except Exception as e:
+        return [], f"无法打开文件选择窗口: {e}"
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            selected = filedialog.askopenfilenames(
+                parent=root, title="选择要引用的文件"
+            )
+        finally:
+            root.destroy()
+    except Exception as e:
+        return [], f"无法打开文件选择窗口: {e}"
+    return [os.path.abspath(path) for path in selected], ""
 
 
 def setup_routes(manager: "WebUIManager"):
@@ -209,6 +287,39 @@ def setup_routes(manager: "WebUIManager"):
                     "messageCode": get_msg_code("get_sessions_failed"),
                 },
             )
+
+    @router.post("/api/resolve-files")
+    async def resolve_files(room_id: str, request: Request):
+        """把拖入的文件名解析成专案目录里的绝对路径，只返回唯一匹配"""
+        room = manager.get_room(room_id)
+        if room is None:
+            return room_not_found()
+        try:
+            data = await request.json()
+        except ValueError:
+            data = {}
+        raw_names = data.get("names") if isinstance(data, dict) else None
+        names = (
+            [name for name in raw_names if isinstance(name, str) and name][:20]
+            if isinstance(raw_names, list)
+            else []
+        )
+        directory = (
+            room.current_session.project_directory if room.current_session else ""
+        )
+        found = await asyncio.to_thread(resolve_project_files, directory, names)
+        return JSONResponse(content=found)
+
+    @router.post("/api/pick-files")
+    async def pick_files(room_id: str):
+        """打开本机的文件选择窗口，返回选中的绝对路径"""
+        room = manager.get_room(room_id)
+        if room is None:
+            return room_not_found()
+        paths, error = await asyncio.to_thread(pick_local_files)
+        if error:
+            return JSONResponse(status_code=500, content={"paths": [], "error": error})
+        return JSONResponse(content={"paths": paths})
 
     @router.post("/api/queue/{message_id}/recall")
     async def recall_queued_message(room_id: str, message_id: str):
@@ -419,6 +530,8 @@ async def handle_websocket_message(room: Room, session: WebFeedbackSession, data
         feedback = data.get("feedback", "")
         images = data.get("images", [])
         settings = data.get("settings", {})
+        # 用户回话或发来消息，连续没有回复的等待时间重新计算
+        room.mark_user_replied()
         if session.is_awaiting_feedback():
             # AI 正在等回复：作为对当前提问的回复
             await session.submit_feedback(feedback, images, settings)

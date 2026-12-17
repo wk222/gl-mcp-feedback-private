@@ -66,6 +66,7 @@
 - **自定义声音**：导航右侧「自定义声音」展开设置面板，支持选择音频（非空且最大 5 MB，先用浏览器解码验证）、试听/停止、恢复默认电话铃声。音频原始字节与文件名保存在 IndexedDB 数据库 `gl_mcp_feedback_preferences` 的 `sounds` 对象仓库、键 `alertSound`，事务提交后才更新当前设置，保存失败保持原设置；不上传服务器、不随包分发音频文件。同源的各对话共用设置，`gl_mcp_feedback_sound_settings` BroadcastChannel 即时同步，窗口聚焦时也重新读取；刷新页面后保留，清除浏览器数据后恢复默认。首次交互解锁 Web Audio，解码结果缓存在内存里，读存储失败时使用已载入的声音或默认铃声。
 - **未读标记**：开着好几个对话的页面时，靠标签页分清哪个有新消息。`notifyNewFeedback()` 在页面没在被看（`isViewing()`：标签页在前台且浏览器窗口有焦点才算在看）时调用 `markUnread()`：图标换成绿色的 NEW 字样（`UNREAD_FAVICON_SVG` 用路径画三个字母，不依赖字体，转成 data URL 存在 `UNREAD_FAVICON_HREF`，不新增文件；`setFavicon()` 整个换掉 `<link id="favicon">`），标题不变。切回标签页且窗口有焦点时（`visibilitychange`、`focus`）`clearUnread()` 还原图标。只有会响提示音的 `session_updated` 才打标记，`silent: true` 的和 `queue_delivered` 不打；图标依赖浏览器支持动态换 SVG 图标（Chrome、Firefox 支持）
 - **图片上传**：支持文件选择和 Ctrl+V 粘贴，base64 编码随反馈一起发送；客户端同时生成长边 ≤ 320px 的 JPEG 缩略图（`thumbnail`，data URL）随每张图片一起上传，服务端单独保存，仅用于对话记录展示
+- **拖入文件与路径**：拖到输入框的文件由 `handleDroppedFiles()` 处理：`extractDroppedPaths()` 尽量从 `file.path`、`text/uri-list`、`text/plain` 里的 `file://` 地址或绝对路径取出原路径并插入输入框；拿不到原路径时图片仍作为附件，其他文件把文件名 POST 到 `{ROOM_BASE}/api/resolve-files`，服务端在房间会话的 `project_directory` 里按文件名查找，只插入唯一匹配的绝对路径（同名多处理不猜），查不到时提示用「插入路径」。点「插入路径」调用 `{ROOM_BASE}/api/pick-files`，服务端用本机文件选择窗口（tkinter，`asyncio.to_thread` 里运行）返回原文件绝对路径；`insertPathsIntoComposer()` 负责去重、换行插入并把光标放到末尾
 
 ### 消息队列
 AI 没在等回复时（正在干活，或上一次调用已经结束），用户发的消息先排队，有两条路送到 AI 手里，谁先到谁取走所有排队中的消息，同一条消息不会送达两次：AI 调用完任意一次工具时由 Cursor 钩子来取（随工具调用送达），或者 AI 下次调用 `interactive_feedback` 时一并返回（随提问送达）。不会因为 AI 再次提问而丢失。队列按房间分，每个对话一个，只被自己的调用取走。
@@ -88,6 +89,7 @@ Cursor 对每次 MCP 工具调用有 120 秒的空闲超时：120 秒内收不�
 - **心跳**：`WebFeedbackSession.wait_for_feedback()` 把一次长等拆成每段 `HEARTBEAT_INTERVAL_SECONDS`（30 秒），每段没等到回复就调一次 `on_heartbeat(已等秒数, 总秒数)`。`server.build_heartbeat()` 把它接到 FastMCP 的 `ctx.report_progress()`，`interactive_feedback` 的 `ctx: Context | None` 参数由 FastMCP 注入，不出现在工具参数里。回调从 `interactive_feedback` 经 `server.launch_web_feedback_ui()`、`web.launch_web_feedback_ui()` 一路传到 `wait_for_feedback()`。客户端没给进度令牌（请求里没有 `progressToken`）时 `report_progress()` 什么也不做；心跳出错只记日志，不影响等待
 - **等待时限**：`timeout` 默认 600 秒，上限是 `MAX_FEEDBACK_TIMEOUT_SECONDS`，由环境变量 `MCP_MAX_FEEDBACK_TIMEOUT` 决定（范围 60–3300，越界按边界取值，非数字按 600）。上限取 3300 是因为 Cursor 对单次调用有 3600 秒硬上限，超过后客户端放弃调用，服务端再发进度通知会让整条 MCP 连接被标成 error。实际等待比 `timeout` 少 5 秒（不超过 30 秒的少 1 秒、最少 5 秒，`effective_wait_seconds()`），免得和客户端自己的时限撞在边界上
 - **用户没回复**：时限到了，会话标成 `TIMEOUT` 并清理资源，抛 `FeedbackTimeoutError`（`utils/error_handler.py`，`TimeoutError` 的子类，带 `waited_seconds`）。`interactive_feedback` 单独接住它，返回以 `[interactive_feedback TIMEOUT]` 开头的提示（`build_timeout_guidance()`）：这不是用户的答复，让 AI 立即再次调用，`summary` 用一两句话重述问题即可，页面上留着上一轮的完整内容。别的 `TimeoutError`（套接字等）不会被当成「用户没回复」，走通用的错误提示
+- **连续无回复总时限**：`Room.unanswered_since` 记用户最后一次回话后开始等待的时间（`create_session()` 里设置，用户通过 WebSocket 回复或发排队消息时 `Room.mark_user_replied()` 清空）。`WebUIManager.max_no_reply_seconds` 由 `MCP_MAX_NO_REPLY_TIMEOUT` 决定（默认 7200，即 2 小时，最小 60）。`launch_web_feedback_ui()` 按剩余总时限缩短本次等待；达到上限时调用 `WebUIManager.end_room_without_reply(room)`（`Room.end_for_no_reply()` 结束当前等待并标成 `completed`，房间照常销毁、页面显示「对话已结束」），抛 `FeedbackLimitReachedError`（`FeedbackTimeoutError` 的子类，带 `total_seconds`）。`interactive_feedback` 先接住它，返回 `[interactive_feedback ENDED]`（`build_no_reply_guidance()`），让 AI 结束回合、不要再次调用，避免继续消耗请求次数
 - **核对**：心跳在 Cursor 3.26.13 上实测有效（一次提问等了 174 秒没有超时）。心跳不起作用时，Cursor 的 MCP 日志（`mcp-server-user-gl-mcp-feedback.log`）里会出现 `MCP tool call timed out (idle)`，钩子日志里对应调用的 `duration` 是 120.0 秒；超过总时限的是 `(max_total)`
 - 测试：`tests/unit/test_feedback_wait.py`（会话的等待与心跳、用 FastMCP 内存客户端验证进度通知、`timeout` 上限、用户没回复时的提示）
 
@@ -169,6 +171,8 @@ Cursor 对每次 MCP 工具调用有 120 秒的空闲超时：120 秒内收不�
     - `POST /api/queue/take` — 钩子在 AI 调用完一次工具后来取排队的消息：有消息返回 `{ "additional_context": "..." }`，没有返回 `{}`；只取这个房间的队列
     - `POST /api/queue/{id}/recall` — 撤回排队中的消息，返回 `{ status, messageCode, feedback, images }`，`images` 每项含 `name` 和原图 `data`（data URL），供恢复输入框；消息不在这个房间的队列里或已被取走返回 409
     - `DELETE /api/queue/{id}` — 删除排队中的消息，不返回消息内容；消息不在这个房间的队列里或已被取走返回 409
+    - `POST /api/resolve-files` — 请求体 `{ "names": [文件名...] }`，在房间当前会话的 `project_directory` 里按文件名查找（跳过 `.git`、`node_modules`、`.venv` 等目录，最多找 2 秒），只返回唯一匹配的绝对路径：`{ "paths": { 文件名: 路径 }, "ambiguous": [匹配到多个的文件名] }`；用于浏览器拖入文件拿不到原路径时的兜底
+    - `POST /api/pick-files` — 在本机弹出系统文件选择窗口（多选），返回 `{ "paths": [绝对路径...] }`；打不开窗口时返回 500 和 `error`
     - `GET /api/current-session` — 返回房间当前会话详情
     - `WebSocket /ws` — 实时通信（反馈提交、会话更新、排队结果通知、排队消息被取走的通知、房间销毁的通知 `room_closed`）；房间不存在或没有会话时拒绝连接
 

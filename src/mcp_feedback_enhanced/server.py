@@ -27,7 +27,12 @@ from pydantic import Field
 
 from . import __version__
 from .debug import server_debug_log as debug_log
-from .utils.error_handler import ErrorHandler, ErrorType, FeedbackTimeoutError
+from .utils.error_handler import (
+    ErrorHandler,
+    ErrorType,
+    FeedbackLimitReachedError,
+    FeedbackTimeoutError,
+)
 
 
 # ===== 编码初始化 =====
@@ -309,6 +314,30 @@ def build_timeout_guidance(waited_seconds: float) -> str:
     )
 
 
+def build_no_reply_guidance(total_seconds: float) -> str:
+    """用户连续没有回复达到总时限时给 AI 的提示
+
+    Args:
+        total_seconds: 连续没有回复的总时限（秒）
+
+    Returns:
+        提示文字，让 AI 结束这一回合，不要再调用工具等待
+    """
+    if total_seconds % 3600 == 0:
+        duration = f"{int(total_seconds // 3600)} 小时"
+    elif total_seconds % 60 == 0:
+        duration = f"{int(total_seconds // 60)} 分钟"
+    else:
+        duration = f"{total_seconds:g} 秒"
+    return (
+        "[interactive_feedback ENDED]\n"
+        f"用户连续 {duration} 没有回复，等待已自动结束。"
+        "这不是用户的答复，也不代表问题已解决。\n"
+        "请立即结束这一回合，不要再调用 interactive_feedback，也不要继续等待；"
+        "用一句话告诉用户因长时间没有回复已结束本次等待，等用户主动发新消息后再继续。"
+    )
+
+
 # ===== MCP Prompt 定义 =====
 # Ultra-minimal activation prompt. The full interaction contract lives in
 # the user's project rules (gl-mcp-feedback 交互规范) and in
@@ -381,7 +410,7 @@ async def interactive_feedback(
     Strict prohibitions:
         - While this tool is available, DO NOT invoke Cursor's built-in ``AskQuestion``. Route every question through the decision section of ``summary``.
         - DO NOT end the turn with a plain-text reply when there is substantive content for the user to read. Put it in ``summary``.
-        - When the result is empty (the user skipped), re-call this tool to ask why; when it starts with ``[interactive_feedback TIMEOUT]`` (no reply in time), re-call it to keep waiting. Only stop on explicit termination (``结束`` / ``不用了`` / ``stop`` / ``done``).
+        - When the result is empty (the user skipped), re-call this tool to ask why; when it starts with ``[interactive_feedback TIMEOUT]`` (no reply in this call), re-call it to keep waiting. When it starts with ``[interactive_feedback ENDED]`` (the user has not replied for the total limit, default 2 hours), stop: end the turn without calling this tool again and wait for the user's next message. Only stop on explicit termination (``结束`` / ``不用了`` / ``stop`` / ``done``) or an ENDED result.
         - Use only the declared parameters: names like ``question`` / ``choices`` / ``options`` belong to ``AskQuestion`` and fail schema validation here. Never set ``conversation_id``, a Cursor hook fills it in.
 
     ``summary`` structure: exactly two ``##`` sections, in this order, with headings in the user's language (for Chinese: ``## 我的理解`` and ``## 等你决定``).
@@ -484,6 +513,14 @@ async def interactive_feedback(
             )
 
         return ToolResult(content=feedback_items)
+
+    except FeedbackLimitReachedError as e:
+        debug_log(f"用户连续 {e.total_seconds:g} 秒没有回复，结束等待")
+        return ToolResult(
+            content=[
+                TextContent(type="text", text=build_no_reply_guidance(e.total_seconds))
+            ]
+        )
 
     except FeedbackTimeoutError as e:
         debug_log(f"用户 {e.waited_seconds:g} 秒内没有回复")

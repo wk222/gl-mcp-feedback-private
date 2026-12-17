@@ -78,6 +78,7 @@ class Room:
         touched_at: 房间最近一次有动静的时间戳（秒），会话的进展不算在内。
         ended_at: stop 钩子报告回合结束的时间戳（秒），没报告过或对话又动起来之后为 None。
         ended_status: stop 钩子报告的回合结束状态（TurnStatus 的值），``ended_at`` 为 None 时也为 None。
+        unanswered_since: 用户最后一次回话之后第一次开始等待的时间戳（秒），用户回话后清空。
     """
 
     # 房间里最多保留的会话数量
@@ -108,6 +109,7 @@ class Room:
         self.touched_at = self.created_at
         self.ended_at: float | None = None
         self.ended_status: str | None = None
+        self.unanswered_since: float | None = None
         self.message_queue = MessageQueue(on_pending_changed=self._on_pending_changed)
         self.pending_session_update = False
         # 钩子送达时存过图片的目录，房间销毁时删除
@@ -161,6 +163,38 @@ class Room:
     def touch(self) -> None:
         """记一次动静：房间闲置的时间从这里算起"""
         self.touched_at = time.time()
+
+    def mark_user_replied(self) -> None:
+        """用户回话或发来消息：重新开始计算连续没有回复的时间"""
+        self.unanswered_since = None
+
+    def unanswered_seconds(self, now: float | None = None) -> float:
+        """用户连续没有回复的秒数；还没有开始等待时为 0
+
+        Args:
+            now: 当前时间戳（秒），默认取系统时间。
+        """
+        if self.unanswered_since is None:
+            return 0.0
+        moment = time.time() if now is None else now
+        return max(0.0, moment - self.unanswered_since)
+
+    def end_for_no_reply(self, message: str = "长时间没有回复，自动结束") -> bool:
+        """连续没有回复达到总时限：结束当前等待并把房间标成已结束
+
+        Returns:
+            True 表示记下了结束标记。
+        """
+        session = self.current_session
+        if session is not None and session.is_awaiting_feedback():
+            session.status = SessionStatus.COMPLETED
+            session.status_message = message
+            session.feedback_completed.set()
+        self.ended_at = time.time()
+        self.ended_status = TurnStatus.COMPLETED
+        self.touch()
+        debug_log(f"房间 {self.room_id} 连续没有回复，自动结束")
+        return True
 
     @property
     def last_activity(self) -> float:
@@ -275,6 +309,9 @@ class Room:
         else:
             # 页面还没连上，等它连上后补发会话更新通知
             self.pending_session_update = True
+
+        if self.unanswered_since is None:
+            self.unanswered_since = session.created_at
 
         self._enforce_session_capacity()
         return session
